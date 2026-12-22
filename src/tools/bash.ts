@@ -56,6 +56,8 @@ export function spawnShell(
   // cmd.exe /s strips the outermost quotes, so it needs a pair of its own or
   // `"C:\\Program Files\\x.exe" "arg"` breaks. PowerShell takes normal quoting.
   const isCmd = shell === 'cmd.exe';
+  // a habit from cmd.exe; in bash it creates a file named nul that Windows can hardly delete
+  if (process.platform === 'win32' && /bash\.exe$/i.test(shell)) command = command.replace(/(>\s*)nul(?=$|[\s;&|)])/gi, '$1/dev/null');
   return spawn(shell, [...argsPrefix, isCmd ? `"${command}"` : command], {
     cwd,
     env: process.env,

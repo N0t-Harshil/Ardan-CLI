@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { runAgentLoop, type RenderEvent } from '../src/agent.ts';
 import { listInstallable } from '../src/plugins/install.ts';
 import { OllamaProvider } from '../src/providers/ollama.ts';
-import { defaultShell, modelShell } from '../src/tools/bash.ts';
+import { bashTool, defaultShell, modelShell } from '../src/tools/bash.ts';
 import { editTool, readTool } from '../src/tools/files.ts';
 import { globTool, globToRegExp, grepTool } from '../src/tools/globgrep.ts';
 import { buildToolRegistry } from '../src/tools/index.ts';
@@ -94,11 +94,14 @@ test('the catalog has no duplicates and stays small', async () => {
   assert.deepEqual(readTodos(dir).map((item) => item.status), ['completed', 'pending']);
 });
 
-test('Bash on Windows uses the bash that comes with Git, never WSL', { skip: process.platform !== 'win32' }, () => {
+test('Bash on Windows uses the bash that comes with Git, never WSL', { skip: process.platform !== 'win32' }, async () => {
   const { shell } = modelShell();
   assert.ok(shell === 'cmd.exe' || /[\\/]bin[\\/]bash\.exe$/.test(shell), shell);
   assert.doesNotMatch(shell, /system32/i);
   assert.equal(defaultShell().shell, 'cmd.exe', 'what the user types keeps its shell');
+  const outcome = await bashTool().run({ command: 'echo a > nul && echo b 2>NUL && echo "x > nullable"' }, ctx);
+  assert.match(outcome.output, /b\s+x > nullable/);
+  assert.ok(!fs.readdirSync(dir).some((name) => name.toLowerCase() === 'nul'), 'no file named nul');
 });
 
 /* --------------------------------------------------------- agent loop */
