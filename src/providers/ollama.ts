@@ -1,4 +1,5 @@
 // Ollama native /api/chat streaming adapter (100% local, zero cost).
+import { loadImages } from '../images.ts';
 import http from 'node:http';
 import https from 'node:https';
 import { ProviderError } from '../types.ts';
@@ -60,7 +61,8 @@ function toOllamaMessages(messages: ChatMessage[]): Record<string, unknown>[] {
       }
       return wire;
     }
-    return { role: msg.role, content: msg.content || '' };
+    const images = loadImages(msg.images).map((image) => image.data);
+    return { role: msg.role, content: msg.content || '', ...(images.length ? { images } : {}) };
   });
 }
 

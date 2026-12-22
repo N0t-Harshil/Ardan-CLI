@@ -1,7 +1,9 @@
 // Zero-dependency ANSI renderer.
+import path from 'node:path';
 import readline from 'node:readline';
 import type { RenderEvent } from './agent.ts';
 import type { PermissionAnswer } from './types.ts';
+import { MarkdownStream, selectOption, shareKeyboard, turnHint, withKeyboard } from './ui.ts';
 import { parseSingleCall } from './utils/tooljson.ts';
 
 const ENABLE_COLOR =
@@ -22,26 +24,64 @@ export const yellow = (text: string) => color('93', text);
 export const cyan = (text: string) => color('96', text);
 export const magenta = (text: string) => color('95', text);
 
+export const accent = (text: string) => color('38;5;141', text);
+
+/** Menus, the input box and formatted answers need a real terminal on both ends. */
+export const fullTerminal = (): boolean =>
+  Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.env.TERM !== 'dumb';
+
+const paintDiff = (line: string): string => {
+  const mark = /^(?: *\d+ )?([+-]) /.exec(line)?.[1];
+  return mark === '+' ? green(line) : mark === '-' ? red(line) : dim(line);
+};
+
 export function clearLine(): void {
   if (process.stdout.isTTY) process.stdout.write('\r\x1b[2K');
 }
 
-export function printBanner(provider: string, model: string): void {
-  const banner = `
- █████╗ ██████╗ ██████╗  █████╗ ███╗   ██╗
-██╔══██╗██╔══██╗██╔══██╗██╔══██╗████╗  ██║
-███████║██████╔╝██║  ██║███████║██╔██╗ ██║
-██╔══██║██╔══██╗██║  ██║██╔══██║██║╚██╗██║
-██║  ██║██║  ██║██████╔╝██║  ██║██║ ╚████║
-╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝
-  open coding agent - any provider`;
-  if (process.stdout.isTTY && process.stdout.columns < 60) {
-    console.log(magenta('ARDAN'));
-  } else {
-    console.log(magenta(banner.slice(1)));
+const LOGO = [
+  ' █████╗ ██████╗ ██████╗  █████╗ ███╗   ██╗',
+  '██╔══██╗██╔══██╗██╔══██╗██╔══██╗████╗  ██║',
+  '███████║██████╔╝██║  ██║███████║██╔██╗ ██║',
+  '██╔══██║██╔══██╗██║  ██║██╔══██║██║╚██╗██║',
+  '██║  ██║██║  ██║██████╔╝██║  ██║██║ ╚████║',
+  '╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝',
+];
+const LOGO_COLORS = [213, 177, 141, 105, 69, 39];
+
+export interface StartInfo {
+  version: string;
+  provider: string;
+  model: string;
+  folder: string;
+  /** What stops the first prompt from working, if anything. */
+  problem?: string;
+}
+
+/** Logo and session card in a terminal, one line everywhere else. */
+export function printBanner(info: StartInfo, full: boolean): void {
+  const columns = process.stdout.columns || 80;
+  if (!full || columns < 50) {
+    console.log(`${bold(accent('ardan'))} ${dim(`${info.version} · ${info.provider} · ${info.model}`)}`);
+    if (info.problem) console.log(yellow(`⚑ ${info.problem}`));
+    return;
   }
-  console.log(`\n ● ${green(provider)} ${dim(`(${model})`)}\n`);
-  console.log(dim(' Type /help for commands. @file to attach. !cmd to run shell. Ctrl+C to interrupt.'));
+  const inner = Math.min(64, columns - 4);
+  const center = (text: string, size: number) => ' '.repeat(Math.max(0, Math.floor((columns - size) / 2))) + text;
+  const fit = (text: string) => (text.length > inner - 13 ? `…${text.slice(14 - inner)}` : text);
+  const row = (label: string, value: string) =>
+    center(`${dim('│')}  ${dim(label.padEnd(10))}${fit(value)}${' '.repeat(Math.max(0, inner - 12 - fit(value).length))}${dim('│')}`, inner + 2);
+  console.log();
+  LOGO.forEach((line, index) => console.log(center(color(`38;5;${LOGO_COLORS[index]}`, line), 42)));
+  const tagline = 'the open coding agent for any model';
+  console.log(`\n${center(dim(tagline), tagline.length)}\n`);
+  console.log(center(dim(`╭${'─'.repeat(inner)}╮`), inner + 2));
+  console.log(row('provider', info.provider));
+  console.log(row('model', info.model));
+  console.log(row('folder', info.folder));
+  console.log(center(dim(`╰${'─'.repeat(inner)}╯`), inner + 2));
+  const status = info.problem ? `⚑ ${info.problem}` : `● ready · v${info.version}`;
+  console.log(center(info.problem ? yellow(status) : green(status), status.length));
 }
 
 export interface Renderer {
@@ -58,18 +98,23 @@ export class LiveRenderer implements Renderer {
   private lastOutputWasText = false;
   private readonly print: (line: string) => void;
   private readonly write: (text: string) => void;
+  private readonly writeRaw: (text: string) => void;
   private toolNames = new Set<string>();
   private suppress: { buffer: string } | null = null;
   private wb = ''; // streamed-char window (line assembler)
   private midLine = false; // part of the current line is already on screen
   private inThinking = false;
+  private turnStarted = Date.now();
+  private readonly markdown?: MarkdownStream;
 
   constructor(
     print: (line: string) => void = (line) => console.log(line),
     write: (text: string) => void = (text) => process.stdout.write(text),
   ) {
     this.print = print;
-    this.write = write;
+    this.markdown = process.stdout.isTTY && process.env.TERM !== 'dumb' ? new MarkdownStream() : undefined;
+    this.write = (text) => write(this.markdown ? this.markdown.push(text) : text);
+    this.writeRaw = write;
     this.showSpinner = Boolean(process.stdout.isTTY) && process.env.ARDAN_NO_SPINNER !== '1';
   }
 
@@ -79,6 +124,7 @@ export class LiveRenderer implements Renderer {
   }
 
   startTurn(): void {
+    this.turnStarted = Date.now();
     this.lastOutputWasText = false;
   }
 
@@ -171,10 +217,8 @@ export class LiveRenderer implements Renderer {
   finishTurn(): void {
     this.stopSpinner();
     this.flushPending();
-    if (this.lastOutputWasText) {
-      this.print('');
-      this.lastOutputWasText = false;
-    }
+    this.endAnswer();
+    this.lastOutputWasText = false;
   }
 
   private flushPending(): void {
@@ -201,12 +245,13 @@ export class LiveRenderer implements Renderer {
     if (!this.showSpinner) return;
     this.waitingLabel = label;
     if (this.spinner) return;
-    const frames = ['·   ', '··  ', '··· ', '  ··', '   ·'];
+    const frames = ['·', '✢', '✶', '✻', '✶', '✢'];
     this.spinner = setInterval(() => {
       const icon = frames[this.frame++ % frames.length];
       process.stdout.clearLine?.(0);
       process.stdout.cursorTo?.(0);
-      process.stdout.write(dim(`${icon}${this.waitingLabel}`));
+      const seconds = Math.floor((Date.now() - this.turnStarted) / 1000);
+      process.stdout.write(`${accent(`${icon} ${this.waitingLabel}…`)} ${dim(turnHint(`${seconds}s`, this.waitingLabel.length + 4))}`);
     }, 180);
   }
 
@@ -220,8 +265,16 @@ export class LiveRenderer implements Renderer {
     }
   }
 
+  /** The input box and tool lines bring their own blank line in a terminal. */
+  private endAnswer(): void {
+    if (!this.markdown) return this.ensureFreshLine();
+    this.writeRaw(this.markdown.end());
+  }
+
   private ensureFreshLine(): void {
     if (this.lastOutputWasText) {
+      const rest = this.markdown?.end();
+      if (rest) this.writeRaw(rest);
       this.print('');
       this.lastOutputWasText = false;
     }
@@ -238,8 +291,9 @@ export class LiveRenderer implements Renderer {
       case 'thinking': {
         if (!event.text) break;
         this.stopSpinner();
+        if (!this.inThinking) this.writeRaw(dim('✻ '));
         this.inThinking = true;
-        this.write(dim(event.text));
+        this.writeRaw(dim(event.text));
         break;
       }
       case 'notice': {
@@ -250,7 +304,7 @@ export class LiveRenderer implements Renderer {
       case 'turn_start': {
         this.stopSpinner();
         this.ensureFreshLine();
-        this.startSpinner(' thinking...');
+        this.startSpinner('Thinking');
         break;
       }
       case 'text': {
@@ -262,28 +316,34 @@ export class LiveRenderer implements Renderer {
         this.stopSpinner();
         this.flushPending();
         this.ensureFreshLine();
-        this.print(dim(`  ● ${event.call || event.tool}`));
-        this.startSpinner(` ${event.tool} working...`);
+        const [, name, rest] = /^([\w-]*)([\s\S]*)$/.exec(event.call || event.tool || '')!;
+        this.print(`${accent('●')} ${bold(name)}${rest}`);
+        this.startSpinner(`Running ${event.tool}`);
         break;
       }
       case 'tool_result': {
         this.stopSpinner();
         this.ensureFreshLine();
-        const mark = event.ok ? green('⎿ ok') : red('⎿ err');
-        this.print(`    ${mark} ${dim(event.result || '')}`);
-        this.startSpinner(' continuing...');
+        // paths inside the project read better without the long prefix
+        let result = (event.result || (event.ok ? 'done' : 'failed')).replaceAll(process.cwd() + path.sep, '');
+        const room = (process.stdout.columns || Infinity) - 9;
+        if (!result.includes('\n') && result.length > room) result = `${result.slice(0, room - 1)}…`;
+        this.print(event.ok ? `  ⎿  ${dim(result)}` : red(`  ⎿  ✖ ${result}`));
+        for (const line of event.diff || []) this.print(`     ${paintDiff(line)}`);
+        if (process.stdout.isTTY) this.print('');
+        this.startSpinner('Thinking');
         break;
       }
       case 'status': {
         this.stopSpinner();
         this.flushPending();
-        this.ensureFreshLine();
+        this.endAnswer();
         break;
       }
       case 'turn_end': {
         this.stopSpinner();
         this.flushPending();
-        this.ensureFreshLine();
+        this.endAnswer();
         break;
       }
       case 'error': {
@@ -299,11 +359,29 @@ export class LiveRenderer implements Renderer {
 
 /* -------------------------------------------------- permission prompt */
 
-export async function askPermission(tool: string, call: string, preview: string[] = []): Promise<PermissionAnswer> {
+const SCOPES: Record<string, string> = { write: 'file changes', bash: 'commands', web: 'web access' };
+
+export async function askPermission(
+  tool: string,
+  call: string,
+  preview: string[] = [],
+  category = tool,
+): Promise<PermissionAnswer> {
   clearLine();
+  if (fullTerminal()) {
+    console.log(`\n${yellow('╭─')} ${bold(tool)}`);
+    if (tool === 'Edit' || tool === 'Write') preview = preview.map(paintDiff);
+    for (const line of preview.length ? preview : [call]) console.log(`${yellow('│')} ${line}`);
+    console.log(`${yellow('╰─')} Allow this?`);
+    const choice = await selectOption(
+      ['Yes', `Yes, and allow all ${SCOPES[category] || category.replace('mcp:', 'tools of ')} this session`, 'No'],
+      'yan',
+    );
+    return choice === 0 ? 'allow' : choice === 1 ? 'always' : 'deny';
+  }
   console.log(yellow(`  ? ${bold(tool)} ${dim(call)}`));
   for (const line of preview) {
-    console.log(`      ${line.startsWith('+ ') ? green(line) : line.startsWith('- ') ? red(line) : line}`);
+    console.log(`      ${tool === 'Edit' || tool === 'Write' ? paintDiff(line) : line}`);
   }
   const answer = (await readUserLine(yellow('    allow? [y] once  [a] this session  [n] no '))).trim().toLowerCase();
   if (answer === 'a' || answer === 'always') return 'always';
@@ -311,8 +389,11 @@ export async function askPermission(tool: string, call: string, preview: string[
 }
 
 /** One-shot prompt on a fresh readline interface. Ctrl+C / Ctrl+D answer with ''. */
-export async function readUserLine(prompt: string): Promise<string> {
+export const readUserLine = (prompt: string): Promise<string> => withKeyboard(() => questionLine(prompt));
+
+async function questionLine(prompt: string): Promise<string> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  if (fullTerminal()) shareKeyboard(rl);
   return await new Promise<string>((resolve) => {
     rl.on('close', () => resolve(''));
     rl.on('SIGINT', () => {

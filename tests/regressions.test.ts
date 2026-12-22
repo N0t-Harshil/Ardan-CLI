@@ -26,12 +26,16 @@ const context = (workdir: string): ToolContext => ({
   workdir, sessionId: 't', signal: new AbortController().signal, state: new Map(),
 });
 
-type Reply = { text?: string; tool?: [string, object] };
+type Reply = { status?: number; text?: string; tool?: [string, object] };
 
 /** Runs the CLI against a model that plays back `replies`. */
 async function cli(opts: {
   replies: Reply[]; args?: string[]; workdir?: string; configDir?: string;
   settings?: object; input?: string; ttyLines?: string[];
+  /** Run the full-screen UI: wait for each text, then send the keys. */
+  /** Runs while the fake API is still up. */
+  after?: (ardan: (...args: string[]) => Promise<{ code: number | null; output: string }>) => Promise<void>;
+  screen?: Array<[waitFor: string, keys: string]>;
 }) {
   const workdir = opts.workdir || tmpDir('work');
   const configDir = opts.configDir || tmpDir('cfg');
@@ -42,6 +46,11 @@ async function cli(opts: {
     req.on('end', () => {
       requests.push(JSON.parse(body));
       const reply = opts.replies[requests.length - 1] || { text: 'done' };
+      if (reply.status) {
+        res.writeHead(reply.status);
+        res.end('{"error":{"message":"no"}}');
+        return;
+      }
       const delta = reply.tool
         ? { tool_calls: [{ index: 0, id: `c${requests.length}`, function: { name: reply.tool[0], arguments: JSON.stringify(reply.tool[1]) } }] }
         : { content: reply.text };
@@ -60,7 +69,9 @@ async function cli(opts: {
   delete env.ARDAN_MAX_TURNS;
   // pretend stdin is a terminal so the interactive loop runs over a pipe
   const fakeTty = 'data:text/javascript,Object.defineProperty(process.stdin,"isTTY",{value:true})';
+  const fakeScreen = `${fakeTty};Object.assign(process.stdout,{isTTY:true,columns:80,rows:24})`;
   const child = spawn(process.execPath, [
+    ...(opts.screen ? ['--import', fakeScreen] : []),
     ...(opts.ttyLines ? ['--import', fakeTty] : []),
     path.join(root, 'bin', 'ardan.js'), '-p', 'openai', '-m', 'm', '--cwd', workdir, ...(opts.args || []),
   ], { env });
@@ -79,10 +90,27 @@ async function cli(opts: {
   };
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
-  if (!opts.ttyLines) child.stdin.end(opts.input || '');
-  const timer = setTimeout(() => child.kill(), 20_000);
+  let from = 0;
+  const steps = [...(opts.screen || [])];
+  child.stdout.on('data', () => {
+    while (steps.length) {
+      const at = output.indexOf(steps[0][0], from);
+      if (at === -1) return;
+      from = at + steps[0][0].length;
+      child.stdin.write(steps.shift()![1]);
+    }
+  });
+  if (!opts.ttyLines && !opts.screen) child.stdin.end(opts.input || '');
+  const timer = setTimeout(() => child.kill(), opts.screen ? 9_000 : 20_000);
   const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
   clearTimeout(timer);
+  await opts.after?.((...args) => new Promise((resolve) => {
+    const other = spawn(process.execPath, [path.join(root, 'bin', 'ardan.js'), ...args], { env });
+    let text = '';
+    other.stdout.on('data', (chunk) => (text += chunk));
+    other.stderr.on('data', (chunk) => (text += chunk));
+    other.on('close', (exit) => resolve({ code: exit, output: text }));
+  }));
   server.close();
   return { code, output, stdout, requests, workdir, configDir };
 }
@@ -96,6 +124,27 @@ test('interactive session survives its first line and honors permission answers'
   assert.equal(run.requests.length, 4, run.output);
   assert.equal(fs.existsSync(path.join(run.workdir, 'yes.txt')), true);
   assert.equal(fs.existsSync(path.join(run.workdir, 'no.txt')), false);
+});
+
+test('full-screen UI: keys typed before a permission question is readable do not answer it', async () => {
+  const write = (file: string): Reply => ({ tool: ['Write', { file_path: file, content: '1' }] });
+  const screen: Array<[string, string]> = [['shift+tab', 'go\r'], ['Allow this?', 'y\r']];
+  const early = cli({ replies: [write('early.txt')], screen });
+  // nothing answers that question, so the run ends with the harness timeout unless it was approved
+  const denied = cli({ replies: [write('a.txt'), { text: 'bye' }], screen: [['shift+tab', '/exi\r']] });
+  assert.equal((await denied).code, 0); // Enter ran the highlighted /exit
+  const run = await early;
+  assert.equal(fs.existsSync(path.join(run.workdir, 'early.txt')), false, run.output);
+});
+
+test('full-screen UI: a message typed during a turn is sent after it; Esc interrupts', async () => {
+  const run = await cli({
+    replies: [{ tool: ['Sleep', { seconds: 1 }] }, { text: 'first done' }, { text: 'second done' }, { tool: ['Sleep', { seconds: 60 }] }],
+    screen: [['shift+tab', 'go\r'], ['Sleep(1)', 'and this\r'], ['second done', ''], ['shift+tab', 'long one\r'], ['Sleep(60)', '\x1b'], ['interrupted', ''], ['shift+tab', '/exit\r']],
+  });
+  assert.equal(run.code, 0, run.output);
+  assert.equal(run.requests[2].messages.at(-1).content, 'and this');
+  assert.equal(run.requests.length, 4);
 });
 
 test('--continue sends earlier prompts and /rewind keeps the system prompt', async () => {
@@ -197,6 +246,41 @@ test('deny rules beat --yes; a full context is summarized before the next prompt
   assert.match(run.requests.at(-1).messages[1].content, /summary of older work/);
 });
 
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+
+test('images are attached, survive --continue, and are dropped when the model refuses them', async () => {
+  const workdir = tmpDir('image');
+  fs.writeFileSync(path.join(workdir, 'my shot.png'), PNG);
+  const first = await cli({ replies: [{ text: 'a dot' }], args: ['what is @"my shot.png"'], workdir });
+  const [, image] = first.requests[0].messages[1].content;
+  assert.equal(image.image_url.url, `data:image/png;base64,${PNG.toString('base64')}`);
+  const again = await cli({
+    replies: [{ status: 400 }, { text: 'ok' }], args: ['--continue'], input: 'and @"my shot.png"?\nnext\n',
+    workdir, configDir: first.configDir,
+  });
+  assert.equal(JSON.stringify(again.requests[0]).split('data:image').length - 1, 2);
+  assert.doesNotMatch(JSON.stringify(again.requests[1]), /data:image/);
+  assert.match(again.output, /may not support images/);
+});
+
+test('--bg runs a task to the end, and kill stops one', async () => {
+  const run = await cli({
+    replies: [{ tool: ['Write', { file_path: 'bg.txt', content: '1' }] }, { text: 'bg finished' }, { tool: ['Sleep', { seconds: 60 }] }],
+    args: ['--bg', '--name', 'one', '--yes', 'write it'],
+    after: async (ardan) => {
+      assert.deepEqual(await ardan('wait', 'one', '--timeout', '20s'), { code: 0, output: 'one: done\n' });
+      assert.match((await ardan('logs', 'one')).output, /bg finished/);
+      await ardan('--bg', '--name', 'two', '-p', 'openai', '-m', 'm', 'sleep');
+      assert.equal((await ardan('wait', 'two', '--timeout', '1s')).code, 124);
+      assert.equal((await ardan('kill', 'two')).code, 0);
+      assert.match((await ardan('ps')).output, /killed +two[\s\S]*done +one/);
+      assert.equal((await ardan('kill', 'one')).code, 1);
+    },
+  });
+  assert.equal(run.code, 0, run.output);
+  assert.equal(fs.existsSync(path.join(run.workdir, 'bg.txt')), true);
+});
+
 /* ------------------------------------------------------------ units */
 
 test('allow rules do not cover chained commands or paths outside the project', () => {
@@ -214,7 +298,9 @@ test('allow rules do not cover chained commands or paths outside the project', (
 test('permission previews show the change and the whole command, without escape codes', () => {
   const dir = tmpDir('preview');
   fs.writeFileSync(path.join(dir, 'a.txt'), 'same\r\nold\r\nend');
-  assert.deepEqual(previewCall(writeTool(), { file_path: 'a.txt', content: 'same\nnew\nend' }, dir), ['- old', '+ new']);
+  assert.deepEqual(previewCall(writeTool(), { file_path: 'a.txt', content: 'same\nnew\nend' }, dir), ['1   same', '2 - old', '2 + new', '3   end']);
+  const edit = { file_path: 'a.txt', old_string: 'old', new_string: 'new\nmore' };
+  assert.deepEqual(previewCall(editTool(), edit, dir), ['1   same', '2 - old', '2 + new', '3 + more', '4   end']);
   const long = `echo ${'x'.repeat(100)} && rm important\x1b[2K`;
   const shown = previewCall(bashTool(), { command: long }, dir).join('');
   assert.match(shown, /rm important/);

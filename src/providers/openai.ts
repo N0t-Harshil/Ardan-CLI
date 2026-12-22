@@ -1,5 +1,6 @@
 // OpenAI-compatible Chat Completions streaming adapter.
 // Covers openai, groq, mistral, openrouter, deepseek and any custom /v1.
+import { loadImages } from '../images.ts';
 import { ProviderError } from '../types.ts';
 import type {
   ChatMessage,
@@ -40,7 +41,15 @@ function toWireMessages(messages: ChatMessage[]): WireMessage[] {
         content: msg.content || '',
       };
     }
-    return { role: msg.role, content: msg.content };
+    const images = loadImages(msg.images);
+    if (!images.length) return { role: msg.role, content: msg.content };
+    return {
+      role: msg.role,
+      content: [
+        { type: 'text', text: msg.content },
+        ...images.map((image) => ({ type: 'image_url', image_url: { url: `data:${image.type};base64,${image.data}` } })),
+      ],
+    };
   });
 }
 

@@ -1,8 +1,9 @@
 // Ardan CLI entry: argument parsing, subcommands, REPL bootstrap.
 import fs from 'node:fs';
 import path from 'node:path';
-import { printBanner, readUserLine, dim, cyan, green, red, magenta, bold } from './render.ts';
+import { fullTerminal, printBanner, readUserLine, dim, cyan, green, red, magenta, bold } from './render.ts';
 import { startRepl } from './repl.ts';
+import { findJob, jobStatus, killJob, listJobs, logFile, reportJob, startJob, waitForJob } from './jobs.ts';
 import { pluginCommand } from './plugins/install.ts';
 import {
   autoPickProvider,
@@ -35,6 +36,7 @@ ${bold('Options')}
   -y, --yes                   auto-accept tool calls (for scripts/CI)
       --check <command>       run after edits; failures go back to the model (e.g. "npm test")
       --json                  one-shot: print one JSON result on stdout, progress on stderr
+      --bg [--name <name>]    run the task in the background (add --yes to let it change files)
       --plan                  start in plan mode (read-only tools)
       --cwd <dir>             working directory (default: current)
       --resume <id>           resume session id
@@ -79,9 +81,9 @@ if (HELP) {
 const argv = process.argv.slice(2);
 const positional: string[] = [];
 const flags: Record<string, string | boolean> = {};
-const BOOL_FLAGS = new Set(['yes', 'plan', 'continue', 'fork', 'json']);
+const BOOL_FLAGS = new Set(['yes', 'plan', 'continue', 'fork', 'json', 'bg', 'follow']);
 const SHORTS: Record<string, string> = {
-  p: 'provider', m: 'model', y: 'yes', c: 'continue',
+  p: 'provider', m: 'model', y: 'yes', c: 'continue', f: 'follow',
 };
 
 for (let i = 0; i < argv.length; i++) {
@@ -259,6 +261,67 @@ if (subcommand === 'models') {
   process.exit(0);
 }
 
+/* ------------------------------------------------- background sessions */
+if (['ps', 'logs', 'kill', 'wait'].includes(subcommand) && positional.length <= 2) {
+  try {
+    if (subcommand === 'ps') {
+      const jobs = listJobs().slice(0, 20);
+      if (!jobs.length) console.log(dim('no background sessions; start one: ardan --bg --yes "<task>"'));
+      for (const job of jobs) {
+        const status = jobStatus(job);
+        const paint = status === 'running' ? cyan : status === 'done' ? green : red;
+        const minutes = Math.round(((job.ended || Date.now()) - job.started) / 60_000);
+        console.log(`  ${paint(status.padEnd(8))} ${bold(job.name || job.id)}  ${dim(`${minutes}m · ${job.cwd}`)}\n           ${job.task.replace(/\s+/g, ' ').slice(0, 100)}`);
+      }
+      process.exit(0);
+    }
+    const job = findJob(positional[1]);
+    if (subcommand === 'kill') {
+      await killJob(job);
+      console.log(green(`✔ stopped ${job.name || job.id}`));
+      process.exit(0);
+    }
+    if (subcommand === 'logs') {
+      let shown = 0;
+      const print = () => {
+        const log = fs.readFileSync(logFile(job.id));
+        process.stdout.write(log.subarray(shown));
+        shown = log.length;
+      };
+      print();
+      if (flags.follow) await waitForJob(job.id, Infinity, print);
+      process.exit(0);
+    }
+    const limit = /^(\d+)([smh]?)$/.exec(String(flags.timeout ?? ''));
+    if (flags.timeout !== undefined && !limit) throw new Error('--timeout takes a number and s, m or h, e.g. 30m');
+    const unit = { s: 1_000, m: 60_000, h: 3_600_000 }[limit?.[2] || 's']!;
+    const status = await waitForJob(job.id, limit ? Number(limit[1]) * unit : Infinity);
+    console.log(`${job.name || job.id}: ${status}`);
+    process.exit(status === 'done' ? 0 : status === 'running' ? 124 : 1);
+  } catch (error) {
+    console.error(red(`✖ ${(error as Error).message}`));
+    process.exit(1);
+  }
+}
+
+if (flags.bg) {
+  try {
+    if (!positional.length) throw new Error('--bg needs a task: ardan --bg --yes "<task>"');
+    const name = typeof flags.name === 'string' ? flags.name : undefined;
+    const args = argv.filter((arg, index) => arg !== '--bg' && arg !== '--name' && argv[index - 1] !== '--name');
+    const job = startJob(args, positional.join(' '), name);
+    const label = job.name || job.id;
+    console.log(green(`✔ running in the background: ${label}`));
+    if (!flags.yes) console.log(dim('  without --yes it can read, but anything that needs permission is refused'));
+    console.log(dim(`  ardan logs ${label} -f   ·   ardan wait ${label}   ·   ardan kill ${label}`));
+    process.exit(0);
+  } catch (error) {
+    console.error(red(`✖ ${(error as Error).message}`));
+    process.exit(1);
+  }
+}
+reportJob();
+
 /* ----------------------------------------------------------------- main */
 const workdir = path.resolve(typeof flags.cwd === 'string' ? (flags.cwd as string) : process.cwd());
 if (!fs.existsSync(workdir)) {
@@ -292,7 +355,13 @@ if (flags.json) {
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
 }
 
-printBanner(chosenProvider, chosenModel);
+const fullScreen = fullTerminal() && !prompt;
+let problem: string | undefined;
+if (fullScreen && chosenProvider === 'ollama') {
+  const running = await fetch(`${getApiBase('ollama', settings)}/api/tags`, { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
+  if (!running) problem = 'Ollama is not running: open its app or run "ollama serve"';
+}
+printBanner({ version: VERSION, provider: chosenProvider, model: chosenModel, folder: workdir, problem }, fullScreen);
 
 // not awaited: on exit the REPL lets the event loop drain naturally, and an
 // unsettled top-level await would turn that into exit code 13

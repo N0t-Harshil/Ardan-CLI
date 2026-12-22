@@ -10,6 +10,8 @@ export interface ToolCall {
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** Image files attached to a user message. */
+  images?: string[];
   /** For assistant messages with tool calls. */
   toolCalls?: ToolCall[];
   /** For tool results. */
@@ -130,6 +132,8 @@ export interface SessionEvent {
   text?: string;
   /** Context sent ahead of a user prompt (attached files, active goal). */
   prefix?: string;
+  /** Image files attached to a user prompt. */
+  images?: string[];
   toolCalls?: ToolCall[];
   toolCallId?: string;
   toolName?: string;

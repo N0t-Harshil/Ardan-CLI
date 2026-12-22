@@ -97,6 +97,13 @@ never fail over, so code you keep on your machine stays there. Switch model or p
 ### 🛡️ Safe by default
 - Permission prompts for every write or command, showing the exact diff or full
   command — allow once, for the session, or deny. Three modes: `ask`, `acceptEdits`, `bypass`.
+- **A real terminal UI:** type `/` for a command menu or `@` for files, pick
+  answers with the arrow keys, switch between asking, allowing file changes and
+  plan mode with Shift+Tab, and see mode, model and context use under the input.
+- **Images:** `@shot.png`, `@"path with spaces.png"`, or Alt+V to paste a
+  screenshot (needs a model that can see images).
+- **Background sessions:** `ardan --bg --yes --name tests "fix the failing tests"`,
+  then `ardan ps`, `ardan logs tests -f`, `ardan wait tests`, `ardan kill tests`.
 - **Checked work:** `/check npm test` (or `--check "npm test"`) runs your tests
   after every edit. If they fail, the model gets the output and fixes it, up to 3
   times, so "done" means your check passed.

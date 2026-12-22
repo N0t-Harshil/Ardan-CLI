@@ -24,6 +24,8 @@ export interface RenderEvent {
   call?: string;
   ok?: boolean;
   result?: string;
+  /** What a file edit changed, for display. */
+  diff?: string[];
   turn?: number;
   tokensPerSecond?: number;
 }
@@ -46,6 +48,8 @@ export interface LoopOptions {
   state?: Map<string, unknown>;
   /** entities appended per-loop (e.g. @file contents) */
   extraContextPrefix?: string;
+  /** Image files sent with the prompt. */
+  images?: string[];
 }
 
 const MAX_TOOL_OUTPUT = 30_000;
@@ -76,6 +80,7 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
     history.push({
       role: 'user',
       content: options.extraContextPrefix ? `${options.extraContextPrefix}\n\n${input}` : input,
+      ...(options.images?.length ? { images: options.images } : {}),
     });
   }
 

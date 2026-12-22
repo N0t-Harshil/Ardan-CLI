@@ -203,7 +203,7 @@ export class SessionStore {
     const history: ChatMessage[] = [];
     for (const event of this.readEvents()) {
       if (event.type === 'user') {
-        history.push({ role: 'user', content: [event.prefix, event.text].filter(Boolean).join('\n\n') });
+        history.push({ role: 'user', content: [event.prefix, event.text].filter(Boolean).join('\n\n'), ...(event.images ? { images: event.images } : {}) });
       } else if (event.type === 'assistant') {
         history.push({
           role: 'assistant',
@@ -221,6 +221,16 @@ export class SessionStore {
       }
     }
     return history;
+  }
+
+  /** Forget attached images, for a model that cannot take them. */
+  dropImages(): void {
+    const lines = fs.readFileSync(this.file, 'utf8').split('\n').map((line) => {
+      if (!line.includes('"images"')) return line;
+      const { images: _, ...event } = JSON.parse(line);
+      return JSON.stringify(event);
+    });
+    fs.writeFileSync(this.file, lines.join('\n'), 'utf8');
   }
 
   /** Everything before the latest user prompt, as text for a summary ('' = nothing to do). */

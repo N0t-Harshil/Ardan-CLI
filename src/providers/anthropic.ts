@@ -1,4 +1,5 @@
 // Anthropic Messages streaming adapter (native SSE wire format).
+import { loadImages } from '../images.ts';
 import { ProviderError } from '../types.ts';
 import type {
   ChatMessage,
@@ -55,7 +56,11 @@ function buildContentBlocks(
       }
       continue;
     }
-    wire.push({ role: 'user', content: [{ type: 'text', text: msg.content }] });
+    const images = loadImages(msg.images).map((image) => ({
+      type: 'image',
+      source: { type: 'base64', media_type: image.type, data: image.data },
+    }));
+    wire.push({ role: 'user', content: [...images, { type: 'text', text: msg.content }] });
   }
   return { system, messages: wire };
 }

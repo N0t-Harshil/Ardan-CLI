@@ -26,7 +26,8 @@ all = ["anthropic>=0.40.0", "google-generativeai>=0.8.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-ardan = "ardan.main:app"
+# the TypeScript CLI owns the name `ardan`
+ardan-py = "ardan.main:app"
 
 [tool.setuptools.packages.find]
 include = ["ardan*"]

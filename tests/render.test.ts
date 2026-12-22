@@ -1,7 +1,9 @@
 // LiveRenderer streaming filter tests.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { stripVTControlCharacters } from 'node:util';
 import { LiveRenderer } from '../src/render.ts';
+import { MarkdownStream } from '../src/ui.ts';
 import type { RenderEvent } from '../src/agent.ts';
 
 const BK = String.fromCharCode(96);
@@ -94,3 +96,38 @@ function feedText(renderer: LiveRenderer, text: string): void {
   const event: RenderEvent = { type: 'text', text };
   renderer.event(event);
 }
+
+test('markdown looks the same however the stream is cut, and loses no text', () => {
+  const source = [
+    '', '# Title', 'Set **`b` to 3** in `src/**/a.js`, 2 * 3 and a lone ` tick, src/**/b.', '',
+    '1. first', '- second **unclosed', `${TRI}js`, 'const a = **1**;', TRI, '| a | b |', 'end',
+  ].join('\n');
+  const render = (size: number) => {
+    const stream = new MarkdownStream(() => 200);
+    let shown = '';
+    for (let at = 0; at < source.length; at += size) shown += stream.push(source.slice(at, at + size));
+    return stripVTControlCharacters(shown + stream.end());
+  };
+  const expected = [
+    '● Title', '  Set b to 3 in src/**/a.js, 2 * 3 and a lone ` tick, src/**/b.', '',
+    '  1. first', '  • second **unclosed', '  ── js', '  const a = **1**;', '  ──', '  | a | b |', '  end', '',
+  ].join('\n');
+  for (const size of [1, 2, 3, 7, 1000]) assert.equal(render(size), expected, `chunks of ${size}`);
+});
+
+test('markdown wraps between words and drops terminal control codes', () => {
+  const stream = new MarkdownStream(() => 20);
+  const shown = stream.push('- alpha beta gamma delta\x1b[2J\n') + stream.end();
+  assert.equal(shown.includes('\x1b[2J'), false);
+  assert.deepEqual(stripVTControlCharacters(shown).trimEnd().split('\n').map((line) => line.trimEnd()), ['● • alpha beta', '    gamma delta[2J']);
+});
+
+test('markdown tables are drawn, and stay as written when they do not fit', () => {
+  const source = '| File | N |\n|---|:-:|\n| **a.js** | 2 |\nafter';
+  const draw = (columns: number) => {
+    const stream = new MarkdownStream(() => columns);
+    return stripVTControlCharacters([...source].map((char) => stream.push(char)).join('') + stream.end()).split('\n');
+  };
+  assert.deepEqual(draw(80), ['● ┌──────┬───┐', '  │ File │ N │', '  ├──────┼───┤', '  │ a.js │ 2 │', '  └──────┴───┘', '  after', '']);
+  assert.equal(draw(12)[0], '● | File | N |');
+});

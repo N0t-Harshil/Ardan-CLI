@@ -1,4 +1,5 @@
 // Google Gemini streaming adapter (REST + SSE).
+import { loadImages } from '../images.ts';
 import { ProviderError } from '../types.ts';
 import type {
   ChatMessage,
@@ -25,6 +26,7 @@ function sanitizeSchema(node: unknown): unknown {
 }
 
 interface GeminiPart {
+  inlineData?: { mimeType: string; data: string };
   text?: string;
   thought?: boolean;
   functionCall?: { name: string; args?: Record<string, unknown> };
@@ -61,7 +63,8 @@ function toContents(messages: ChatMessage[]): Array<{ role: 'user' | 'model'; pa
       });
       continue;
     }
-    contents.push({ role: 'user', parts: [{ text: msg.content }] });
+    const images = loadImages(msg.images).map((image) => ({ inlineData: { mimeType: image.type, data: image.data } }));
+    contents.push({ role: 'user', parts: [{ text: msg.content }, ...images] });
   }
   // Gemini requires functionResponse parts to be merged into one user turn
   // per responding assistant functionCall sequence; consecutive user tool

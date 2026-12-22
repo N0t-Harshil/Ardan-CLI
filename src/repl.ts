@@ -6,6 +6,8 @@ import readline from 'node:readline';
 import { runAgentLoop, systemPrompt } from './agent.ts';
 import {
   LiveRenderer,
+  accent,
+  fullTerminal,
   askPermission,
   bold,
   color,
@@ -16,6 +18,8 @@ import {
   red,
   yellow,
 } from './render.ts';
+import { aroundPrompt, listenDuringTurn, nextQueued, promptBox, unqueue, selectOption, type Suggestion } from './ui.ts';
+import { imageTooLarge, imageType } from './images.ts';
 import { checkRules, previewCall } from './permissions.ts';
 import { NUM_CTX } from './providers/ollama.ts';
 import { bashTool, bgRegistry, defaultShell, killTree, spawnManagedTask } from './tools/bash.ts';
@@ -65,13 +69,65 @@ import type {
   Usage,
 } from './types.ts';
 
-const SLASH_COMMANDS = [
-  '/help', '/plan', '/model', '/provider', '/tools', '/stats', '/context', '/cost',
-  '/sessions', '/resume', '/clear', '/compact', '/memory', '/init', '/exit',
-  '/tasks', '/agents', '/skills', '/plugins', '/hooks', '/mcp', '/doctor',
-  '/diff', '/copy', '/export', '/rename', '/rewind', '/goal', '/brief',
-  '/review', '/security-review', '/search', '/config', '/schedule', '/output-style', '/check', '/effort', '/permissions', '/status', '/quit',
-];
+/** Built-in commands, most used first: the order of the / menu. */
+const COMMAND_HINTS: Record<string, string> = {
+  '/help': 'all commands and tips',
+  '/model': 'switch model, or list what is available',
+  '/provider': 'switch provider',
+  '/plan': 'research only until you approve a plan',
+  '/check': 'run a command after edits, e.g. /check npm test',
+  '/diff': 'what changed in this project',
+  '/rewind': 'go back to an earlier message',
+  '/compact': 'summarize older messages to free context',
+  '/clear': 'start with an empty conversation',
+  '/resume': 'continue an old session',
+  '/sessions': 'list or delete saved sessions',
+  '/cost': 'tokens used in this session',
+  '/context': 'what fills the context window',
+  '/permissions': 'when to ask before acting',
+  '/plugins': 'install, list, update or remove plugins',
+  '/skills': 'installed skills',
+  '/agents': 'installed sub-agents',
+  '/init': 'write an ARDAN.md for this project',
+  '/memory': 'project memory',
+  '/review': 'review the current diff',
+  '/security-review': 'look for security problems in the diff',
+  '/goal': 'keep a goal in view on every turn',
+  '/brief': 'catch-me-up summary of this session',
+  '/search': 'quick web lookup',
+  '/tasks': 'task list',
+  '/copy': 'copy the last reply',
+  '/export': 'save the conversation as markdown',
+  '/rename': 'name this session',
+  '/effort': 'reasoning effort',
+  '/output-style': 'change how answers are written',
+  '/schedule': 'planned prompts',
+  '/tools': 'active tools',
+  '/hooks': 'configured hooks',
+  '/mcp': 'connected MCP servers',
+  '/status': 'provider, folder, session and mode',
+  '/stats': 'session statistics',
+  '/config': 'open the settings file',
+  '/doctor': 'check the setup',
+  '/exit': 'leave (the session is saved)',
+  '/quit': 'same as /exit',
+};
+
+/** Files and folders that complete an @mention. */
+function fileMentions(typed: string, workdir: string): string[] {
+  const fragment = typed.replace(/\\/g, '/');
+  const folder = fragment.slice(0, fragment.lastIndexOf('/') + 1);
+  const base = fragment.slice(folder.length).toLowerCase();
+  try {
+    return fs
+      .readdirSync(path.resolve(workdir, folder || '.'), { withFileTypes: true })
+      .filter((entry) => entry.name.toLowerCase().startsWith(base) && (base || !entry.name.startsWith('.')))
+      .slice(0, 50)
+      .map((entry) => `@${folder}${entry.name}${entry.isDirectory() ? '/' : ''}`);
+  } catch {
+    return [];
+  }
+}
 
 export interface ReplOptions {
   workdir: string;
@@ -329,7 +385,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       const fresh = pendingBgNotifications(probe);
       for (const task of fresh) {
         const tail = task.stdout.trim().slice(-600) || task.stderr.trim().slice(-600) || '(empty output)';
-        console.log(dim(`  ◔ task ${task.id} finished (exit ${task.code ?? 'signal'})`));
+        void aroundPrompt(() => console.log(dim(`  ◔ task ${task.id} finished (exit ${task.code ?? 'signal'})`)));
         history.push({
           role: 'user',
           content: `[task-notification] background task ${task.id} (${task.command}) finished with exit ${task.code ?? 'signal'}:\n${tail}`,
@@ -337,7 +393,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       }
       for (const { task, delta } of monitorNewData(probe)) {
         const tail = delta.trimEnd().slice(-600);
-        console.log(dim(`  ◔ monitor ${task.id}: new output (${tail.split('\n').length} line(s))`));
+        void aroundPrompt(() => console.log(dim(`  ◔ monitor ${task.id}: new output (${tail.split('\n').length} line(s))`)));
         history.push({
           role: 'user',
           content: `[monitor-notification] task ${task.id} (${task.command}) produced new output:\n${tail}`,
@@ -346,8 +402,10 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     }
     if (!process.env.ARDAN_DISABLE_CRON) {
       checkDue(activeWorkdir).forEach((task) => {
-        console.log(cyan(`  ⏰ scheduled task ${task.id} firing now`));
-        runTurn(`[scheduled task ${task.id}]\n${task.prompt}`).catch((error) => {
+        aroundPrompt(() => {
+          console.log(cyan(`  ⏰ scheduled task ${task.id} firing now`));
+          return runTurn(`[scheduled task ${task.id}]\n${task.prompt}`);
+        }).catch((error) => {
           console.error(red(`  ✖ ${(error as Error).message}`));
         });
       });
@@ -355,6 +413,8 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   }, 2000);
 
   /* ------------------------------------------------------- permissions */
+  /** Change shown under the result of an edit nobody was asked about. */
+  let quietDiff: { tool: string; lines: string[] } | undefined;
   const permissionGate = async (
     tool: ToolDef,
     args: Record<string, unknown>,
@@ -375,7 +435,10 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       }
       if (result.systemMessage) console.log(yellow(`  ⚑ ${result.systemMessage}`));
     }
-    if (tool.permission === 'write') triedToWrite = true;
+    if (tool.permission === 'write') {
+      triedToWrite = true;
+      if (fullTerminal()) quietDiff = { tool: tool.name, lines: previewCall(tool, args, activeWorkdir) };
+    }
     const rule = checkRules(settings.permissionRules, tool, args, activeWorkdir);
     if (rule === 'deny') {
       console.log(red(`  ✖ ${tool.name} denied by a permission rule`));
@@ -389,8 +452,9 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       tool.permission === 'mcp' ? `mcp:${tool.name.split('__')[1]}` : String(tool.permission);
     if (grants.has(category)) return true;
     if (!process.stdin.isTTY) return false;
+    quietDiff = undefined; // the question shows it
     renderer.stopSpinner();
-    const answer: PermissionAnswer = await askPermission(tool.name, tool.renderCall(args), previewCall(tool, args, activeWorkdir));
+    const answer: PermissionAnswer = await askPermission(tool.name, tool.renderCall(args), previewCall(tool, args, activeWorkdir), category);
     if (answer === 'always') {
       grants.add(category);
       return true;
@@ -403,6 +467,12 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     if (!process.stdin.isTTY) throw new Error('AskUserQuestion needs an interactive terminal');
     renderer.stopSpinner();
     console.log(`\n  ${bold('?')} ${bold(question)}`);
+    if (options?.length && !multi && fullTerminal()) {
+      const choice = await selectOption([...options, 'Something else (type it)']);
+      if (choice === null) return '(no answer given)';
+      if (choice < options.length) return options[choice];
+      return (await readUserLine(accent('  ❯ '))).trim() || '(no answer given)';
+    }
     options?.forEach((option, index) => {
       console.log(`    ${cyan(`${index + 1})`)} ${option}`);
     });
@@ -442,7 +512,9 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         ) {
           console.log(yellow('\n  ◇ plan ready — approve implementation?'));
           let approved = false;
-          for (let attempt = 0; attempt < 3 && !approved; attempt++) {
+          if (fullTerminal()) {
+            approved = (await selectOption(['Yes, start implementing', 'No, keep planning'], 'yn')) === 0;
+          } else for (let attempt = 0; attempt < 3 && !approved; attempt++) {
             const answer = (await readUserLine(color('96', '  [y] approve / [n] keep planning > '))).trim().toLowerCase();
             if (answer === 'y' || answer === 'yes') {
               approved = true;
@@ -583,9 +655,13 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       }
     }
     sharedState.set('ask', askAnswer);
-    store.appendEvent({ type: 'user', text: input, prefix: fullPrefix || undefined });
+    const images = findMentions(input).map(({ file }) => file).filter((file) => imageType(file) && !imageTooLarge(file));
+    let failure = '';
+    store.appendEvent({ type: 'user', text: input, prefix: fullPrefix || undefined, images: images.length ? images : undefined });
     sharedState.set('turnIndex', store.userTurns());
     turnRunning = true;
+    const startedAt = Date.now();
+    const stopListening = options.oneShot ? () => undefined : listenDuringTurn();
     const controller = new AbortController();
     const onSigint = () => controller.abort();
     process.once('SIGINT', onSigint);
@@ -597,10 +673,15 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         history,
         input,
         extraContextPrefix: fullPrefix || undefined,
+        images,
         workdir: activeWorkdir,
         maxTurns: settings.maxTurns,
         permissionGate,
-        onEvent: (event) => renderer.event(event),
+        onEvent: (event) => {
+          if (event.type === 'error') failure = event.text || '';
+          if (event.type === 'tool_call') quietDiff = undefined;
+          renderer.event(event.type === 'tool_result' && event.ok && event.tool === quietDiff?.tool ? { ...event, diff: quietDiff?.lines } : event);
+        },
         onAssistantTurn: (turn) => {
           store.appendEvent({ type: 'assistant', text: turn.text, toolCalls: turn.toolCalls });
           if (turn.text.trim()) lastAssistantText = turn.text.trim();
@@ -623,9 +704,22 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         state: sharedState,
       });
       renderer.finishTurn();
-      if (result.aborted) console.log(yellow('\n  ⏹ interrupted — type your next message'));
+      if (images.length && /HTTP 4(00|04|13|15|22)|image|vision|modal/i.test(failure)) {
+        // it would be sent again, and refused again, with every later prompt
+        for (const message of history) delete message.images;
+        store.dropImages();
+        console.log(yellow(`  ⚑ image removed from the conversation; ${activeProvider.current.model} may not support images (/model switches)`));
+      }
+      if (result.aborted) {
+        unqueue();
+        console.log(yellow('\n  ⏹ interrupted — type your next message'));
+      } else if (!result.failed && fullTerminal() && Date.now() - startedAt >= 2000) {
+        const seconds = Math.round((Date.now() - startedAt) / 1000);
+        console.log(dim(`\n  ✓ done in ${seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}`));
+      }
       return !result.aborted && !result.failed;
     } finally {
+      stopListening();
       process.removeListener('SIGINT', onSigint);
       await applyStateRequests();
       turnRunning = false;
@@ -633,14 +727,25 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   };
 
   /* -------------------------------------------------- @file / ! shell */
+  /** @file, or @"any path, spaces included". */
+  const findMentions = (text: string): Array<{ raw: string; file: string }> =>
+    [...text.matchAll(/@(?:"([^"\n]+)"|([\w.\-./\\]+))/g)].map(([, quoted, bare]) => ({
+      raw: quoted || bare,
+      file: path.resolve(activeWorkdir, quoted || bare.replace(/^[/\\]/, '')),
+    }));
+
   const expandMentions = (text: string): string | undefined => {
-    const mentions = [...text.matchAll(/@([\w.\-./\\]+)/g)];
+    const mentions = findMentions(text);
     if (!mentions.length) return undefined;
     const blocks: string[] = [];
-    for (const [, raw] of mentions) {
-      const file = path.resolve(activeWorkdir, raw.replace(/^[/\\]/, ''));
+    for (const { raw, file } of mentions) {
       try {
         const stat = fs.statSync(file);
+        if (imageType(file)) {
+          blocks.push(imageTooLarge(file) ? `[Image ${raw} was not attached: larger than 5 MB]` : `[Attached image: ${raw}]`);
+          if (imageTooLarge(file)) console.log(yellow(`  ⚑ ${raw} is larger than 5 MB and was not attached`));
+          continue;
+        }
         if (stat.size > 64 * 1024) {
           blocks.push(`[Attached: ${raw} — too large (${stat.size}b); use the Read tool on it instead]`);
           continue;
@@ -699,7 +804,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     `  /agents /skills /hooks /mcp /doctor /exit`,
     '',
     `${dim('Custom commands/skills from .ardan/commands and .ardan/skills are callable as /name args')}`,
-    `${dim('Tips: @file attaches  •  !cmd runs shell  •  Ctrl+C interrupts')}`,
+    `${dim('Tips: @file or @image.png attaches  •  Alt+V pastes a screenshot  •  !cmd runs shell  •  Ctrl+C interrupts')}`,
   ].join('\n');
 
   const exitRepl = async (code = 0): Promise<never> => {
@@ -1393,27 +1498,10 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         input: process.stdin,
         output: process.stdout,
         completer: (line: string, callback: (err: null, hits: [string[], string]) => void) => {
-          if (line.startsWith('@')) {
-            const fragment = line.slice(1).replace(/\\/g, '/');
-            const dirPart = fragment.includes('/') ? fragment.slice(0, fragment.lastIndexOf('/')) : '.';
-            const base = fragment.includes('/') ? fragment.slice(fragment.lastIndexOf('/') + 1) : fragment;
-            try {
-              const absDir = path.resolve(workdir, dirPart);
-              const hits = fs
-                .readdirSync(absDir, { withFileTypes: true })
-                .filter((entry) => entry.name.startsWith(base))
-                .slice(0, 12)
-                .map((entry) =>
-                  `@${dirPart === '.' ? '' : `${dirPart}/`}${entry.name}${entry.isDirectory() ? '/' : ''}`,
-                );
-              callback(null, [hits, line]);
-            } catch {
-              callback(null, [[], line]);
-            }
-          } else {
-            const hits = SLASH_COMMANDS.filter((command) => command.startsWith(line));
-            callback(null, [hits, line]);
-          }
+          const hits = line.startsWith('@')
+            ? fileMentions(line.slice(1), activeWorkdir)
+            : Object.keys(COMMAND_HINTS).filter((command) => command.startsWith(line));
+          callback(null, [hits, line]);
         },
         historySize: 200,
         history: inputHistory,
@@ -1493,8 +1581,41 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     await exitRepl();
   }
 
+  /* ---------------------------------------- input box: menu and status */
+  const suggest = (line: string): Suggestion[] => {
+    if (/^\/\S*$/.test(line)) {
+      const all: Suggestion[] = [
+        ...Object.entries(COMMAND_HINTS).map(([value, hint]) => ({ value, hint })),
+        ...[...plugins.commands, ...plugins.skills].map((entry) => ({ value: `/${entry.name}`, hint: entry.description })),
+      ];
+      return all.filter((item) => item.value.startsWith(line.toLowerCase()));
+    }
+    const mention = /(?:^|\s)@(\S*)$/.exec(line);
+    return mention ? fileMentions(mention[1], activeWorkdir).map((value) => ({ value })) : [];
+  };
+  const status = (): [string, string] => {
+    const mode = planMode ? '◇ plan mode, read-only'
+      : autoYes ? '⏵⏵ everything allowed (--yes)'
+      : settings.permissions === 'bypass' ? '⏵⏵ everything allowed'
+      : settings.permissions === 'acceptEdits' ? '⏵⏵ file changes allowed'
+      : '● asks before changes';
+    const limit = settings.contextTokens || (providerName === 'ollama' ? NUM_CTX : 128_000);
+    const k = (tokens: number) => `${(tokens / 1000).toFixed(tokens < 10_000 ? 1 : 0)}k`;
+    const used = contextUsed ? ` · ${k(contextUsed)}/${k(limit)} (${Math.round((contextUsed / limit) * 100)}%)` : '';
+    return [`${mode} · shift+tab · ? for help`, `${providerName} · ${activeProvider.current.model}${used}`];
+  };
+  /** asks -> file changes allowed -> plan -> asks; for this session only. */
+  const cycleMode = (): void => {
+    const wasPlan = planMode;
+    planMode = !wasPlan && (autoYes || settings.permissions === 'acceptEdits');
+    if (!autoYes) settings.permissions = wasPlan || planMode || settings.permissions === 'bypass' ? 'ask' : 'acceptEdits';
+    if (planMode !== wasPlan) rebuildTools();
+  };
+
   while (true) {
-    const line = await askLine(`${cyan('❯')} `);
+    const line = fullTerminal()
+      ? nextQueued() ?? await promptBox({ history: inputHistory, suggest, status, onShiftTab: cycleMode })
+      : await askLine(`${cyan('❯')} `);
     if (line === null || line === '__exit__') await exitRepl();
     await processLineSafely(line || '');
   }
