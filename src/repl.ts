@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { runAgentLoop, systemPrompt } from './agent.ts';
+import { runAgentLoop, systemPrompt, type RenderEvent } from './agent.ts';
 import {
   LiveRenderer,
   accent,
@@ -28,11 +28,14 @@ import { bashTool, bgRegistry, defaultShell, killTree, spawnManagedTask } from '
 import {
   McpServer,
   readonlyTools,
+  PLAN_ALLOWED,
   buildToolRegistry,
   mcpToolDefs,
   type SubLoopFn,
 } from './tools/index.ts';
-import { readTasks } from './tools/tasks.ts';
+import { forgetLogin, hasLogin } from './tools/oauth.ts';
+import { readTodos, todoLine } from './tools/misc.ts';
+import { ALIASES, STAYS_OPEN, openMenu, type MenuState } from './menus.ts';
 import type { AskUserFn } from './tools/interactive.ts';
 import {
   parseFrontmatter,
@@ -47,7 +50,7 @@ import {
   type SkillDef,
 } from './plugins/loader.ts';
 import { pluginCommand } from './plugins/install.ts';
-import { checkDue, readSchedule } from './plugins/scheduler.ts';
+import { checkDue, cronTools, readSchedule, scheduleLabel } from './plugins/scheduler.ts';
 import { monitorNewData, pendingBgNotifications } from './tools/background.ts';
 import { restoreFileHistory, restoreFileHistoryAt, type FileCheckpoint } from './tools/files.ts';
 import {
@@ -63,6 +66,7 @@ import os from 'node:os';
 import { SessionStore, type SessionMeta } from './session.ts';
 import type {
   ChatMessage,
+  McpServerConfig,
   PermissionAnswer,
   Provider,
   Settings,
@@ -77,40 +81,40 @@ const COMMAND_HINTS: Record<string, string> = {
   '/model': 'pick another model',
   '/provider': 'pick another AI provider or add a key',
   '/plan': 'research only until you approve a plan',
-  '/check': 'run a command after edits, e.g. /check npm test',
+  '/check': 'run your tests after every edit',
   '/diff': 'what changed in this project',
   '/rewind': 'go back to an earlier message',
   '/compact': 'summarize older messages to free context',
   '/clear': 'start with an empty conversation',
   '/resume': 'pick an earlier session to continue',
-  '/sessions': 'list or delete saved sessions',
+  '/sessions': 'continue or delete saved sessions',
   '/cost': 'tokens used in this session',
   '/context': 'what fills the context window',
   '/permissions': 'when to ask before acting',
-  '/plugins': 'install, list, update or remove plugins',
-  '/skills': 'installed skills',
-  '/agents': 'installed sub-agents',
-  '/init': 'write an ARDAN.md for this project',
-  '/memory': 'project memory',
+  '/plugins': 'browse, install, update or remove plugins',
+  '/skills': 'use, create or get skills',
+  '/agents': 'use, create or get sub-agents',
+  '/init': 'study the project and write its ARDAN.md',
+  '/memory': 'what the model always knows about this project',
   '/commit': 'commit your changes with a good message',
   '/review': 'review the current diff',
   '/security-review': 'look for security problems in the diff',
   '/goal': 'keep a goal in view on every turn',
   '/brief': 'catch-me-up summary of this session',
   '/search': 'quick web lookup',
-  '/tasks': 'task list',
+  '/tasks': 'checklist and background programs',
   '/copy': 'copy the last reply',
   '/export': 'save the conversation as markdown',
   '/rename': 'name this session',
-  '/effort': 'reasoning effort',
-  '/output-style': 'change how answers are written',
-  '/schedule': 'planned prompts',
+  '/effort': 'how hard the model thinks',
+  '/output-style': 'choose how answers are written',
+  '/schedule': 'plan prompts for later',
   '/tools': 'active tools',
-  '/hooks': 'configured hooks',
-  '/mcp': 'connected MCP servers',
+  '/hooks': 'run your own commands at certain moments',
+  '/mcp': 'connect tools: browser, docs, Linear, Notion...',
   '/status': 'provider, folder, session and mode',
   '/stats': 'session statistics',
-  '/config': 'open the settings file',
+  '/config': 'all settings',
   '/doctor': 'check the setup',
   '/exit': 'leave (the session is saved)',
   '/quit': 'same as /exit',
@@ -194,18 +198,36 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   let activeWorkdir = workdir;
 
   /* ------------------------------------------------------------- MCP */
-  await Promise.all(Object.entries(settings.mcpServers || {}).map(async ([name, config]) => {
+  /** Servers that did not connect, by name. */
+  const mcpFailed = new Map<string, McpServer>();
+  const disconnectMcp = (name: string): void => {
+    const at = mcpServers.findIndex((server) => server.serverName === name);
+    if (at !== -1) {
+      const [server] = mcpServers.splice(at, 1);
+      server.stop();
+      for (const tool of mcpToolsOf.get(server) || []) mcpTools.splice(mcpTools.indexOf(tool), 1);
+    }
+    mcpFailed.delete(name);
+  };
+  const mcpToolsOf = new WeakMap<McpServer, ToolDef[]>();
+  const connectMcp = async (name: string, config: McpServerConfig): Promise<McpServer | undefined> => {
+    disconnectMcp(name);
     const server = new McpServer(name, config);
     try {
-      const infos = await server.connect();
-      mcpTools.push(...mcpToolDefs(server, infos));
+      const serverTools = mcpToolDefs(server, await server.connect());
+      mcpToolsOf.set(server, serverTools);
+      mcpTools.push(...serverTools);
       mcpServers.push(server);
-      console.log(cyan(`  ◆ MCP '${name}' connected`), dim(`(${infos.length} tools)`));
+      console.log(cyan(`  ◆ MCP '${name}' connected`), dim(`(${serverTools.length} tools)`));
+      return server;
     } catch (error) {
       console.error(dim(`  ✖ MCP '${name}' failed: ${(error as Error).message}`));
       server.stop();
+      mcpFailed.set(name, server);
+      return undefined;
     }
-  }));
+  };
+  await Promise.all(Object.entries(settings.mcpServers || {}).map(([name, config]) => connectMcp(name, config)));
 
   /* -------------------------------------- plugins: commands/agents/skills */
   const plugins: {
@@ -216,6 +238,13 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     commands: loadCommands(workdir),
     agents: loadAgents(workdir),
     skills: loadSkills(workdir),
+  };
+  const reloadPlugins = (): void => {
+    plugins.commands = loadCommands(workdir);
+    plugins.agents = loadAgents(workdir);
+    plugins.skills = loadSkills(workdir);
+    outputStyles = loadOutputStyles(workdir);
+    rebuildTools();
   };
   const pluginCount = plugins.commands.length + plugins.agents.length + plugins.skills.length;
   if (pluginCount) {
@@ -228,7 +257,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
 
   /* ------------------------------------------------- history + tools */
   const history: ChatMessage[] = [];
-  const sharedState = new Map<string, unknown>([['historyRef', history]]);
+  const sharedState = new Map<string, unknown>();
   let tools: ToolDef[] = [];
   const baseToolsRef = { current: [] as ToolDef[] };
   const activeProvider = { current: provider };
@@ -241,10 +270,18 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   };
 
   const DEFAULT_SUB_AGENT = (cwd: string): string =>
-    `You are a focused sub-agent spawned by the Task tool, researching/working in: ${cwd}. ` +
-    'Investigate with your available tools and reply with a concise, complete final report (no tool chatter).';
+    `You are a sub-agent of a coding agent. You get one job in the project folder ${cwd}, and nobody can answer questions.
+Search with Grep and Glob, read what matters, and make independent calls in one reply. Stop as soon as the job is done.
+Your last message is the report, and all that the main agent sees: answer the job directly, give file:line for every claim, quote the few lines of code that matter, and say what you did not find or check.`;
 
-  const subLoop: SubLoopFn = async ({ prompt, agent, ctx }) => {
+  /** What each running sub-agent is doing, for the spinner. */
+  const subAgents = new Map<symbol, string>();
+  const showSubAgents = (): void => {
+    const latest = [...subAgents.values()].at(-1);
+    if (latest) emit({ type: 'activity', text: `${subAgents.size > 1 ? `${subAgents.size} sub-agents · ` : ''}${latest}`.slice(0, 60) });
+  };
+
+  const subLoop: SubLoopFn = async ({ prompt, label, agent, ctx }) => {
     let system = DEFAULT_SUB_AGENT(ctx.workdir);
     let subTools: ToolDef[] = readonlyTools(baseToolsRef.current);
     let useProvider = activeProvider.current;
@@ -279,28 +316,42 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     }
     // these steer the main conversation, or would nest sub-agents without end
     const mainOnly = new Set(['Task', 'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'ExitWorktree']);
-    subTools = subTools.filter((tool) => !mainOnly.has(tool.name));
-    const result = await runAgentLoop({
+    subTools = subTools.filter((tool) => !mainOnly.has(tool.name) && (!planMode || PLAN_ALLOWED.has(tool.name)));
+    const subHistory: ChatMessage[] = [{ role: 'system', content: system }];
+    const me = Symbol(label);
+    let failure = '';
+    const run = (input: string, withTools: ToolDef[], maxTurns: number) => runAgentLoop({
       provider: useProvider,
-      tools: subTools,
-      history: [
-        { role: 'system', content: system },
-        { role: 'user', content: prompt },
-      ],
-      input: '',
+      tools: withTools,
+      history: subHistory,
+      input,
       workdir: ctx.workdir,
-      maxTurns: agentDef?.maxTurns || 8,
+      maxTurns,
       // same prompts, hooks, checkpoints and background tasks as the main agent
       permissionGate,
       state: ctx.state,
       onEvent: (event) => {
-        if (event.type === 'error') console.log(dim(`    ✖ sub-agent: ${event.text}`));
+        if (event.type === 'error') failure = event.text || 'failed';
+        if (event.type !== 'tool_call') return;
+        subAgents.delete(me); // the latest one is shown
+        subAgents.set(me, `${label || agent || 'sub-agent'}: ${event.call}`);
+        showSubAgents();
       },
       onToolResult: ({ call, outcome }) => void firePostHooks(call.name, call.args, outcome),
       onUsage: recordUsage,
       signal: ctx.signal,
     });
-    return result.text || '(sub-agent returned nothing)';
+    subAgents.set(me, label || agent || 'sub-agent');
+    showSubAgents();
+    try {
+      let result = await run(prompt, subTools, agentDef?.maxTurns || 25);
+      // what it found so far is worth more than an error
+      if (result.outOfSteps) result = await run('You are out of steps. Write your report now from what you have, and say what is missing.', [], 1);
+      if (result.failed && !result.text) throw new Error(failure);
+      return result.text || '(the sub-agent returned nothing)';
+    } finally {
+      subAgents.delete(me);
+    }
   };
 
   const buildSystem = (): void => {
@@ -309,7 +360,6 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       content: systemPrompt({
         workdir: activeDir(),
         providerLabel: `${providerName} (${activeProvider.current.model})`,
-        tools,
         planMode,
         memory: readMemory(activeDir()),
         agentsSummary: plugins.agents.length
@@ -355,8 +405,6 @@ export async function startRepl(options: ReplOptions): Promise<void> {
           lspServers,
         })
       : baseToolsRef.current;
-    sharedState.set('toolNames', tools.map((tool) => tool.name));
-    sharedState.set('catalogRef', baseToolsRef.current);
     rendererRef?.setSuppressedNames(tools.map((tool) => tool.name));
     buildSystem();
   };
@@ -438,6 +486,29 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     }
   }, 2000);
 
+  /* --------------------------------- one question at a time */
+  // Sub-agents run at the same time: their questions queue up, and nothing is
+  // drawn over the one on the screen.
+  let asking = false;
+  let turnSignal: AbortSignal | undefined;
+  let questions: Promise<unknown> = Promise.resolve();
+  const held: RenderEvent[] = [];
+  const emit = (event: RenderEvent): void => void (asking ? held.push(event) : renderer.event(event));
+  const oneQuestion = <T>(ask: () => Promise<T>): Promise<T> => {
+    const turn = questions.then(async () => {
+      asking = true;
+      renderer.stopSpinner();
+      try {
+        return await ask();
+      } finally {
+        asking = false;
+        for (const event of held.splice(0)) renderer.event(event);
+      }
+    });
+    questions = turn.catch(() => undefined);
+    return turn;
+  };
+
   /* ------------------------------------------------------- permissions */
   /** Change shown under the result of an edit nobody was asked about. */
   let quietDiff: { tool: string; lines: string[] } | undefined;
@@ -478,20 +549,20 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       tool.permission === 'mcp' ? `mcp:${tool.name.split('__')[1]}` : String(tool.permission);
     if (grants.has(category)) return true;
     if (!process.stdin.isTTY) return false;
-    quietDiff = undefined; // the question shows it
-    renderer.stopSpinner();
-    const answer: PermissionAnswer = await askPermission(tool.name, tool.renderCall(args), previewCall(tool, args, activeWorkdir), category);
-    if (answer === 'always') {
-      grants.add(category);
-      return true;
-    }
-    return answer === 'allow';
+    return await oneQuestion(async () => {
+      if (turnSignal?.aborted) return false;
+      if (grants.has(category)) return true; // granted while this one waited
+      quietDiff = undefined; // the question shows it
+      const answer: PermissionAnswer = await askPermission(tool.name, tool.renderCall(args), previewCall(tool, args, activeWorkdir), category);
+      if (answer === 'always') grants.add(category);
+      return answer !== 'deny';
+    });
   };
 
   /* --------------------------------------------------------- ask picker */
-  const askAnswer: AskUserFn = async (question, options, multi) => {
+  const askAnswer: AskUserFn = (question, options, multi) => oneQuestion(async () => {
     if (!process.stdin.isTTY) throw new Error('AskUserQuestion needs an interactive terminal');
-    renderer.stopSpinner();
+    if (turnSignal?.aborted) return '(no answer given)';
     console.log(`\n  ${bold('?')} ${bold(question)}`);
     if (options?.length && !multi && fullTerminal()) {
       const choice = await selectOption([...options, 'Something else (type it)']);
@@ -523,7 +594,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       return multi ? mapped.join(' | ') : mapped[0] as string;
     }
     return raw;
-  };
+  });
 
   /* --------------------------------------- plan/worktree mode switching */
   const applyStateRequests = async (): Promise<void> => {
@@ -691,6 +762,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     const controller = new AbortController();
     const onSigint = () => controller.abort();
     process.once('SIGINT', onSigint);
+    turnSignal = controller.signal;
     try {
       renderer.startTurn();
       const result = await runAgentLoop({
@@ -706,7 +778,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         onEvent: (event) => {
           if (event.type === 'error') failure = event.text || '';
           if (event.type === 'tool_call') quietDiff = undefined;
-          renderer.event(event.type === 'tool_result' && event.ok && event.tool === quietDiff?.tool ? { ...event, diff: quietDiff?.lines } : event);
+          emit(event.type === 'tool_result' && event.ok && event.tool === quietDiff?.tool ? { ...event, diff: quietDiff?.lines } : event);
         },
         onAssistantTurn: (turn) => {
           store.appendEvent({ type: 'assistant', text: turn.text, toolCalls: turn.toolCalls });
@@ -789,10 +861,13 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     const onSigint = () => controller.abort();
     process.once('SIGINT', onSigint);
     try {
-      const outcome = await bashTool().run(
-        { command, timeout: 300 },
-        { workdir: activeWorkdir, sessionId: store.id, signal: controller.signal, state: sharedState } satisfies ToolContext,
-      );
+      const outcome = await spawnManagedTask({
+        ...defaultShell(), // what the user types is for the system's own shell
+        command,
+        ctx: { workdir: activeWorkdir, sessionId: store.id, signal: controller.signal, state: sharedState },
+        timeoutSec: 660,
+        migrateAfter: 300,
+      }).wait;
       console.log(outcome.ok ? outcome.output : red(outcome.output));
     } finally {
       process.removeListener('SIGINT', onSigint);
@@ -800,39 +875,22 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   };
 
   /* ------------------------------------------------------ slash commands */
-  const SLASH_HELP = [
-    `${color('1', 'Slash commands')}`,
-    `  /plan [on|off]     toggle plan mode (EnterPlanMode/ExitPlanMode work too)`,
-    `  /model [name]      switch model (no name: pick from a list)`,
-    `  /provider [name]   switch provider, or add a key (no name: pick from a list)`,
-    `  /tools             list active tools`,
-    `  /stats /context    session + context-window breakdown`,
-    `  /effort low|medium|high   how much the model thinks`,
-    `  /permissions [mode]        view/set permission mode (default/ask/acceptEdits/bypass)`,
-    `  /check [command|off]       run a command after edits, e.g. /check npm test; the model fixes failures`,
-    `  /cost              tokens used in this session, per model`,
-    `  /diff              what changed in this project (git + file history)`,
-    `  /copy              copy the last Ardan reply to the clipboard`,
-    `  /export [file]     dump the transcript as markdown`,
-    `  /rename <title>    rename this session (shows in /sessions)`,
-    `  /rewind [n] [files] continue from user turn n+1 (keeps 1..n); 'files' rolls back changes turns > n made`,
-    `  /goal <text|stop|status>  persistent goal injected in every turn`,
-    `  /brief             catch-me-up summary of this session`,
-    `  /commit [note]     commit the current changes with a message in the project's style`,
-    `  /review  /security-review   guided review passes of the current diff`,
-    `  /search <query>    quick web lookup through the agent`,
-    `  /config            open ~/.ardan/settings.json in your editor`,
-    `  /schedule          planned prompts (cron: CronCreate/CronDelete)`,
-    `  /output-style [n]  list/set an output style (.ardan/output-styles)`,
-    `  /compact [trim]    summarize older messages to free context (trim: just drop them)`,
-    `  /sessions [delete <id>]    list or delete saved sessions (ardan --continue --fork branches one)`,
-    `  /resume /clear /tasks /memory /init`,
-    `  /plugins [install <owner/repo[/path]> | list | update | remove <name>]`,
-    `  /agents /skills /hooks /mcp /doctor /exit`,
-    '',
-    `${dim('Custom commands/skills from .ardan/commands and .ardan/skills are callable as /name args')}`,
-    `${dim('Tips: @file or @image.png attaches  •  Alt+V pastes a screenshot  •  !cmd runs shell  •  Ctrl+C interrupts')}`,
-  ].join('\n');
+  const HELP_TIPS = [
+    '@file or @image.png attaches it  •  Alt+V pastes a screenshot  •  !cmd runs a shell command',
+    'shift+tab changes the mode  •  esc interrupts  •  type while it works to queue the next message',
+  ];
+  const showHelp = (): void => {
+    console.log(`  ${bold('Commands')} ${dim('(typed alone, most open a menu)')}`);
+    const all = [...Object.entries(COMMAND_HINTS), ...[...plugins.commands, ...plugins.skills].map((entry) => [`/${entry.name}`, entry.description])];
+    for (const [name, hint] of all) console.log(`  ${cyan(name.padEnd(18))} ${dim(hint.slice(0, 90))}`);
+    console.log(dim(`\n  ${HELP_TIPS.join('\n  ')}`));
+  };
+
+  const openInEditor = (file: string): void => {
+    const editor = process.platform === 'win32' ? 'notepad.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+    spawn(editor, [file], { detached: true, stdio: 'ignore' }).on('error', () => undefined).unref(); // the path is printed too
+    console.log(cyan(`  opening ${file}`));
+  };
 
   const exitRepl = async (code = 0): Promise<never> => {
     clearInterval(poller);
@@ -946,12 +1004,129 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     return true;
   };
 
+  const menuState = (): MenuState => ({
+    workdir,
+    sessionId: store.id,
+    settings,
+    commands: COMMAND_HINTS,
+    plugins,
+    styles: outputStyles,
+    activeStyle: activeStyleName,
+    check: checkCommand,
+    goal: sessionGoal,
+    planMode,
+    prompts: store.eventsOfType('user').map((event) => String(event.text)),
+    mcp: Object.entries(settings.mcpServers || {}).map(([name, config]) => {
+      const server = mcpServers.find((entry) => entry.serverName === name);
+      return {
+        name,
+        address: config.url || [config.command, ...(config.args || [])].join(' '),
+        state: server ? 'connected' : mcpFailed.get(name)?.loginChallenge ? 'login' : 'failed',
+        tools: (server && mcpToolsOf.get(server)?.length) || 0,
+        web: Boolean(config.url),
+        loggedIn: Boolean(config.url && hasLogin(config.url)),
+      };
+    }),
+    background: [...bgRegistry({ workdir: activeWorkdir, sessionId: store.id, signal: new AbortController().signal, state: sharedState }).values()],
+  });
+
+  /** A command typed alone opens its menu; what is chosen there runs like a typed command. */
   const handleCommand = async (line: string): Promise<void> => {
+    const command = ALIASES[line] || line;
+    if (!fullTerminal() || /\s/.test(command)) return await runCommand(line);
+    if (command === '/help') console.log(dim(`  ${HELP_TIPS.join('\n  ')}\n`));
+    do {
+      const choice = await openMenu(command, menuState());
+      if (choice === undefined) return await runCommand(command);
+      if (choice === null) return;
+      try {
+        await (choice === command ? runCommand(choice) : handleCommand(choice));
+      } catch (error) {
+        console.error(red(`  ✖ ${(error as Error).message}`)); // and back to the menu
+      }
+    } while (STAYS_OPEN.has(command));
+  };
+
+  /** Have the model write a skill or sub-agent, then load it. */
+  const createWithModel = async (kind: 'skill' | 'sub-agent', name: string, purpose: string): Promise<void> => {
+    if (!/^[\w-]+$/.test(name || '') || !purpose) {
+      console.log(yellow(`  usage: /${kind === 'skill' ? 'skills' : 'agents'} new <name> <what it is for>`));
+      return;
+    }
+    const file = kind === 'skill' ? `.ardan/skills/${name}/SKILL.md` : `.ardan/agents/${name}.md`;
+    await runTurn(`Create the ${kind} "${name}" in the file ${file}. Its purpose: ${purpose}
+
+The file starts with frontmatter between --- lines: "name: ${name}" and "description:", one line that says what it does and when to use it, because the model chooses by that line alone.${kind === 'skill' ? '' : ' Add "tools:" with a comma-separated list of only the tools it needs (Read, Grep, Glob, Bash, Edit, Write, WebFetch, WebSearch).'}
+Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and a short example' : 'its role, how it should work, and exactly what its report must contain'}. Look at this project first where that makes them more precise. Keep it under 80 lines, and write only this file.`);
+    reloadPlugins();
+    const made = kind === 'skill' ? plugins.skills.some((entry) => entry.name === name) : plugins.agents.some((entry) => entry.name === name);
+    console.log(made ? green(`  ● ${kind} '${name}' is ready${kind === 'skill' ? `: /${name}` : ''}`) : yellow(`  ⚑ ${file} was not created`));
+  };
+
+  const mcpCommand = async ([action, name, ...rest]: string[]): Promise<void> => {
+    const servers = settings.mcpServers || {};
+    const save = (next: NonNullable<Settings['mcpServers']>): void => {
+      settings.mcpServers = next;
+      updateSettings({ mcpServers: next });
+    };
+    if (action === 'add' && name && rest.length) {
+      if (servers[name]) throw new Error(`there is already a server named '${name}'; remove it first`);
+      // the quotes around "C:/My Files" keep it together
+      const words = [...rest.join(' ').replace(/^-- /, '').matchAll(/"([^"]*)"|(\S+)/g)].map(([, quoted, bare]) => quoted ?? bare);
+      const config: McpServerConfig = /^https?:/.test(words[0]) ? { url: words[0] } : { command: words[0], args: words.slice(1) };
+      save({ ...servers, [name]: config });
+      console.log(dim(`  connecting to ${name} ...`));
+      if (!await connectMcp(name, config) && mcpFailed.get(name)?.loginChallenge && fullTerminal()) {
+        if (await selectOption(['Yes, open the browser', 'Not now'], { title: `${name} needs a login. Log in now?`, shortcuts: 'yn' }) === 0) return await mcpCommand(['login', name]);
+      }
+      return rebuildTools();
+    }
+    const config = servers[name];
+    if (!['connect', 'login', 'logout', 'remove', 'tools'].includes(action) || !name) {
+      console.log(yellow('  usage: /mcp add <name> <https://address or command> | connect | login | logout | remove | tools <name>'));
+      return;
+    }
+    if (!config) throw new Error(`no MCP server named '${name}'`);
+    if (action === 'tools') {
+      const server = mcpServers.find((entry) => entry.serverName === name);
+      for (const tool of (server && mcpToolsOf.get(server)) || []) console.log(`  ${cyan(tool.name.split('__').slice(2).join('__'))}  ${dim(tool.description.replace(/\s+/g, ' ').slice(0, 90))}`);
+      if (!server) console.log(dim('  not connected'));
+      return;
+    }
+    if (action === 'remove') {
+      disconnectMcp(name);
+      const { [name]: _removed, ...others } = servers;
+      save(others);
+      if (config.url && !Object.values(others).some((other) => other.url === config.url)) forgetLogin(config.url);
+      console.log(green(`  ● removed ${name}`));
+    } else if (action === 'logout') {
+      if (config.url) forgetLogin(config.url);
+      disconnectMcp(name);
+      console.log(green(`  ● logged out of ${name}`));
+    } else {
+      if (action === 'login') {
+        const controller = new AbortController();
+        const onSigint = () => controller.abort();
+        process.once('SIGINT', onSigint);
+        try {
+          const server = mcpFailed.get(name) || new McpServer(name, config);
+          await server.login((address) => console.log(`  Log in with your browser. If it does not open, go to:\n  ${cyan(address)}\n${dim('  waiting ... ctrl+c cancels')}`), controller.signal);
+          console.log(green('  ✔ logged in'));
+        } finally {
+          process.removeListener('SIGINT', onSigint);
+        }
+      }
+      await connectMcp(name, config);
+    }
+    rebuildTools();
+  };
+
+  const runCommand = async (line: string): Promise<void> => {
     const [command, ...rest] = line.trim().split(/\s+/);
     const arg = rest.join(' ').trim();
     switch (command) {
       case '/help':
-        console.log(SLASH_HELP);
+        showHelp();
         return;
       case '/plan': {
         planMode = arg ? arg === 'on' || arg === 'true' : !planMode;
@@ -1021,7 +1196,16 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         if (!arg) {
           console.log(`  permissions mode: ${cyan(settings.permissions)}`);
           console.log(`  session grants: ${grants.size ? [...grants].join(', ') : dim('(none this session)')}`);
-          console.log(dim('  set with: /permissions default|ask|acceptEdits|bypass'));
+          console.log(dim('  set with: /permissions ask|acceptEdits|bypass, or allow|deny|remove <rule>, e.g. /permissions allow Bash(npm test)'));
+          return;
+        }
+        const [kind, rule] = [rest[0], rest.slice(1).join(' ')];
+        if (['allow', 'deny', 'remove'].includes(kind) && rule) {
+          const without = (list: string[] = []): string[] => list.filter((entry) => entry !== rule);
+          settings.permissionRules = { allow: without(settings.permissionRules?.allow), deny: without(settings.permissionRules?.deny) };
+          if (kind !== 'remove') settings.permissionRules[kind as 'allow' | 'deny']!.push(rule);
+          updateSettings({ permissionRules: settings.permissionRules });
+          console.log(green(`  ● ${kind === 'allow' ? 'always allowed' : kind === 'deny' ? 'never allowed' : 'removed'}: ${rule}`));
           return;
         }
         const validModes = ['default', 'ask', 'acceptEdits', 'bypass'];
@@ -1092,65 +1276,36 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/memory': {
-        const memoryPath = path.join(activeWorkdir, 'ARDAN.md');
-        if (!fs.existsSync(memoryPath)) {
-          fs.writeFileSync(
-            memoryPath,
-            '# ARDAN.md — project memory\n\nEverything here is injected into the agent system prompt.\n\n- Build: ...\n- Test: ...\n- Conventions: ...\n',
-          );
-          console.log(green(`  ● created ${memoryPath}`));
-        } else {
-          console.log(`  memory file: ${cyan(memoryPath)} — edit it to steer every session`);
-        }
+        // the file in use: a new ARDAN.md would hide an AGENTS.md or CLAUDE.md
+        const memoryPath = memoryFile(activeWorkdir) || path.join(activeWorkdir, 'ARDAN.md');
+        const isNew = !fs.existsSync(memoryPath);
+        if (isNew) fs.writeFileSync(memoryPath, '# Project notes for the coding agent\n');
+        const note = rest[0] === 'add' ? rest.slice(1).join(' ') : '';
+        if (note) {
+          const text = fs.readFileSync(memoryPath, 'utf8');
+          fs.appendFileSync(memoryPath, `${text.endsWith('\n') ? '' : '\n'}- ${note}\n`);
+          buildSystem();
+          console.log(green(`  ● added to ${path.basename(memoryPath)}`));
+        } else if (arg === 'open') openInEditor(memoryPath);
+        else console.log(`  ${isNew ? 'created' : 'memory file:'} ${cyan(memoryPath)} ${dim('(read at the start of every session)')}`);
         return;
       }
       case '/init': {
-        const memoryPath = path.join(activeWorkdir, 'ARDAN.md');
-        if (fs.existsSync(memoryPath)) {
-          console.log(yellow(`  ⓘ ${memoryPath} already exists — leaving it untouched`));
-          return;
-        }
-        const isGit = fs.existsSync(path.join(activeWorkdir, '.git'));
-        const markers: Array<[string, string, string]> = [
-          ['package.json', 'Node/TS', 'npm test'],
-          ['pyproject.toml', 'Python', 'python -m pytest'],
-          ['go.mod', 'Go', 'go test ./...'],
-          ['Cargo.toml', 'Rust', 'cargo test'],
-        ];
-        let project = 'plain project';
-        let test = '(run your test command here)';
-        for (const [file, label, command] of markers) {
-          if (fs.existsSync(path.join(activeWorkdir, file))) {
-            project = label;
-            test = command;
-            break;
-          }
-        }
-        const sampleCount = fs
-          .readdirSync(activeWorkdir, { withFileTypes: true })
-          .filter((entry) => entry.isFile())
-          .slice(0, 10)
-          .map((entry) => `- ${entry.name}`)
-          .join('\n');
-        fs.writeFileSync(
-          memoryPath,
-          [
-            `# ARDAN.md — project memory (scaffolded by /init)`,
-            '',
-            `- Project type: ${project}`,
-            `- Git: ${isGit ? 'yes' : 'no'}`,
-            `- Test command: ${'npm test'.includes(test) ? test : test}`,
-            `- Build command: (fill me in)`,
-            `- Conventions: (fill me in)`,
-            '',
-            '## Top-level files',
-            sampleCount || '(empty directory)',
-          ].join('\n'),
-        );
-        console.log(green(`  ● scaffolded ${memoryPath} — review and fill in the blanks`));
+        const existing = memoryFile(activeWorkdir);
+        const name = existing ? path.basename(existing) : 'ARDAN.md';
+        await runTurn(`${existing ? `Improve ${name}` : `Write ${name}`}, the notes a coding agent reads at the start of every session in this project.
+Study the project first: RepoMap, the README, the package or build files, the CI configuration, and a few central source files.
+Include only what an agent could not see at a glance: the exact commands to build, test (also a single test) and lint; how the parts fit together; conventions that differ from the usual; traps. Verify every command and path you write down. No generic advice, no file listings, under 60 lines.${existing ? ' Keep what is still right.' : ''}`);
+        buildSystem();
         return;
       }
       case '/agents': {
+        if (rest[0] === 'new') return await createWithModel('sub-agent', rest[1], rest.slice(2).join(' '));
+        if (rest[0] === 'run' && rest[2]) {
+          if (!plugins.agents.some((agent) => agent.name === rest[1])) throw new Error(`no sub-agent named '${rest[1]}'`);
+          await runTurn(`Use the Task tool with subagent "${rest[1]}" for this job, then tell me the result:\n${rest.slice(2).join(' ')}`);
+          return;
+        }
         if (!plugins.agents.length) {
           console.log(dim('  no custom subagents — add .ardan/agents/<name>.md (frontmatter: name, description, tools, model)'));
           return;
@@ -1161,6 +1316,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/skills': {
+        if (rest[0] === 'new') return await createWithModel('skill', rest[1], rest.slice(2).join(' '));
         if (!plugins.skills.length) {
           console.log(dim('  no skills — add .ardan/skills/<name>/SKILL.md (frontmatter: name, description)'));
           return;
@@ -1172,18 +1328,15 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       }
       case '/plugin':
       case '/plugins': {
-        if (arg) {
+        if (arg && arg !== 'contents') {
           const result = await pluginCommand(rest, async (summary) => {
             console.log(summary);
             if (autoYes) return true;
+            if (fullTerminal()) return (await selectOption(['Yes, install it', 'No'], { shortcuts: 'yn' })) === 0;
             if (!process.stdin.isTTY) throw new Error('not a terminal: start ardan with --yes to confirm');
             return /^y(es)?$/i.test((await readUserLine('  continue? [y/n] ')).trim());
           });
-          plugins.commands = loadCommands(workdir);
-          plugins.agents = loadAgents(workdir);
-          plugins.skills = loadSkills(workdir);
-          outputStyles = loadOutputStyles(workdir);
-          rebuildTools();
+          reloadPlugins();
           console.log(result);
           return;
         }
@@ -1207,6 +1360,21 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       }
       case '/hooks': {
         const configured = (settings.hooks || {}) as Record<string, Array<{ matcher?: string; command: string }>>;
+        const [action, event, which, ...words] = rest;
+        if (action === 'add' && words.length && ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'SessionEnd'].includes(event)) {
+          configured[event] = [...(configured[event] || []), { ...(which === '*' ? {} : { matcher: which }), command: words.join(' ') }];
+        } else if (action === 'remove' && configured[event]?.[Number(which) - 1]) {
+          configured[event] = configured[event].filter((_entry, index) => index !== Number(which) - 1);
+        } else if (action) {
+          console.log(yellow('  usage: /hooks add <event> <tools or *> <command> | remove <event> <number>'));
+          return;
+        }
+        if (action) {
+          settings.hooks = configured;
+          updateSettings({ hooks: configured });
+          console.log(green(`  ● hook ${action === 'add' ? 'added' : 'removed'}`));
+          return;
+        }
         const events = Object.entries(configured).filter(([, entries]) => entries.length);
         if (!events.length) {
           console.log(dim('  no hooks configured — see ~/.ardan/settings.json "hooks"'));
@@ -1221,6 +1389,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/mcp': {
+        if (arg) return await mcpCommand(rest);
         if (!Object.keys(settings.mcpServers || {}).length && !mcpServers.length) {
           console.log(dim('  no MCP servers yet; in a shell: ardan mcp add <name> <https://address> or ardan mcp add <name> -- <command>'));
           return;
@@ -1235,15 +1404,20 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/tasks': {
-        const tasks = readTasks(activeWorkdir);
-        if (!tasks.length) {
-          console.log(dim('  no tasks yet'));
+        const { background } = menuState();
+        const task = background.find((entry) => entry.id === rest[1]);
+        if (arg) {
+          if (!task) throw new Error('usage: /tasks output <id> | stop <id>');
+          if (rest[0] === 'stop') {
+            if (!task.done) killTree(task.child.pid!);
+            console.log(green(`  ● stopped ${task.id}`));
+          } else console.log([task.stdout, task.stderr].join('\n').trim() || dim('  no output yet'));
           return;
         }
-        for (const task of tasks) {
-          const box = task.status === 'completed' ? '[x]' : task.status === 'in_progress' ? '[~]' : '[ ]';
-          console.log(`  ${box} ${cyan(task.id)} ${task.content}`);
-        }
+        const todos = readTodos(activeWorkdir);
+        for (const item of todos) console.log(`  ${todoLine(item)}`);
+        for (const entry of background) console.log(`  ${cyan(entry.id)} ${entry.done ? dim('finished') : green('running')}  ${entry.command}`);
+        if (!todos.length && !background.length) console.log(dim('  nothing on the checklist and nothing running in the background'));
         return;
       }
       case '/doctor': {
@@ -1264,13 +1438,24 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/schedule': {
+        if (arg) {
+          const [create, , remove] = cronTools();
+          const adding = rest[0] === 'add';
+          if (!adding && rest[0] !== 'remove') throw new Error('usage: /schedule add <every:30m | daily:09:30 | at:2026-12-31T09:30> <prompt> | remove <id>');
+          const outcome = await (adding ? create : remove).run(
+            adding ? { schedule: rest[1], prompt: rest.slice(2).join(' ') } : { id: rest[1] },
+            { workdir: activeWorkdir, sessionId: store.id, signal: new AbortController().signal, state: sharedState },
+          );
+          console.log(outcome.ok ? green(`  ● ${outcome.output}`) : red(`  ✖ ${outcome.output}`));
+          return;
+        }
         const tasks = readSchedule(activeWorkdir);
         if (!tasks.length) {
-          console.log(dim('  no scheduled prompts — the model can CronCreate them, or CronList shows one-shot jobs'));
+          console.log(dim('  nothing planned; /schedule add daily:09:30 <prompt>'));
           return;
         }
         for (const task of tasks) {
-          console.log(`  ${cyan(task.id)}  ${task.kind === 'every' ? `every ${task.minutes}m` : task.kind === 'daily' ? `daily ${task.time}` : `at ${task.at}`}${task.recurring ? '' : dim(' (once)')}  ${dim(task.prompt.slice(0, 60))}`);
+          console.log(`  ${cyan(task.id)}  ${scheduleLabel(task)}  ${dim(task.prompt.slice(0, 60))}`);
         }
         return;
       }
@@ -1489,14 +1674,15 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/config': {
-        const editor = process.platform === 'win32' ? 'notepad.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
-        const args = process.platform === 'darwin' ? [settingsPath()] : [settingsPath()];
-        try {
-          spawn(editor, args, { detached: true, stdio: 'ignore' }).unref?.();
-        } catch {
-          /* launcher missing - print path instead */
+        if (rest[0] === 'thinking' && ['on', 'off'].includes(rest[1])) {
+          settings.alwaysThinking = rest[1] === 'on';
+          updateSettings({ alwaysThinking: settings.alwaysThinking });
+          activeProvider.current = provider = createSessionProvider(providerName, activeProvider.current.model, settings);
+          console.log(green(`  ● thinking ${rest[1]}`));
+          return;
         }
-        console.log(cyan(`  opening ${settingsPath()} — changes apply on next start`));
+        openInEditor(settingsPath());
+        console.log(dim('  changes apply on the next start'));
         return;
       }
       case '/check': {
@@ -1691,14 +1877,12 @@ async function closeHttpPool(): Promise<void> {
   ]);
 }
 
-function readMemory(workdir: string): string | undefined {
+function memoryFile(workdir: string): string | undefined {
   // projects set up for other agents work as they are
-  for (const name of ['ARDAN.md', 'AGENTS.md', 'CLAUDE.md']) {
-    try {
-      return fs.readFileSync(path.join(workdir, name), 'utf8');
-    } catch {
-      /* try the next one */
-    }
-  }
-  return undefined;
+  return ['ARDAN.md', 'AGENTS.md', 'CLAUDE.md'].map((name) => path.join(workdir, name)).find((file) => fs.existsSync(file));
+}
+
+function readMemory(workdir: string): string | undefined {
+  const file = memoryFile(workdir);
+  return file && fs.readFileSync(file, 'utf8');
 }

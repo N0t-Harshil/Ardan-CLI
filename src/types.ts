@@ -48,6 +48,8 @@ export interface ToolDef {
    * read-only tools run silently.
    */
   readonly permission: 'auto' | 'write' | 'bash' | 'mcp' | 'web';
+  /** Calls next to each other in one reply run at the same time. */
+  readonly parallel?: boolean;
   run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutcome>;
   /** One-line summary shown before execution. */
   renderCall(args: Record<string, unknown>): string;
@@ -106,6 +108,8 @@ export interface McpServerConfig {
   url?: string;
   /** Sent with every request; ${NAME} is replaced from the environment. */
   headers?: Record<string, string>;
+  /** For servers whose browser login needs an app you registered yourself. */
+  oauth?: { clientId: string; clientSecret?: string; callbackPort?: number };
 }
 
 export interface Settings {

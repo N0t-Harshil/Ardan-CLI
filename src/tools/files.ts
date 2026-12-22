@@ -1,10 +1,12 @@
 // File tools: Read / Write / Edit / ListDir (relative to the workdir).
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ToolContext, ToolDef, ToolOutcome } from '../types.ts';
+import type { ToolContext, ToolDef } from '../types.ts';
+import { walk } from './globgrep.ts';
 
 const MAX_LINE = 2000;
-const MAX_BYTES = 256 * 1024;
+const MAX_BYTES = 20 * 1024 * 1024;
+const MAX_CHARS = 28_000; // the agent loop clips tool output at 30k
 
 function resolveInWorkdir(ctx: ToolContext, raw: string): string {
   const p = String(raw || '');
@@ -84,22 +86,38 @@ export function restoreFileHistoryAt(ctx: ToolContext, maxTurn: number): string[
   return applyRestore(ctx, firstAfter);
 }
 
-export function mrkdwnEscape(text: string): string {
-  return text;
+/** Errors a model can act on: what is wrong and where the file may be instead. */
+function explain(error: unknown, ctx: ToolContext, file: string): string {
+  const { code, message } = error as NodeJS.ErrnoException;
+  if (code === 'EISDIR') return `${file} is a folder; use ListDir or Glob`;
+  if (code !== 'ENOENT') return message;
+  const similar: string[] = [];
+  const name = path.basename(file).toLowerCase();
+  walk(ctx.workdir, (found) => {
+    if (path.basename(found).toLowerCase() === name) similar.push(path.relative(ctx.workdir, found).replace(/\\/g, '/'));
+  });
+  return `no such file: ${file}${similar.length ? `. Did you mean ${similar.slice(0, 5).join(' or ')}?` : '. Use Glob to find it'}`;
 }
+
+/** Lines `from`..`to` (1-based) the way Read shows them. */
+const numberedLines = (lines: string[], from: number, to: number): string[] =>
+  lines.slice(from - 1, to).map((line, index) => {
+    const text = line.replace(/\r$/, '');
+    return `${String(from + index).padStart(6)}→${text.length > MAX_LINE ? `${text.slice(0, MAX_LINE)}…` : text}`;
+  });
 
 export function readTool(): ToolDef {
   return {
     name: 'Read',
     description:
-      'Read a text file. Returns content with line numbers. Optionally start at an offset for large files.',
+      'Read a text file, with line numbers. Read a file before you edit it. Long files come in parts: the last line says which offset to continue from. Read several files at once by making several calls in one reply.',
     permission: 'auto',
     parameters: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Path to the file (absolute or relative to cwd).' },
         offset: { type: 'number', description: 'Line to start from (default 1).' },
-        limit: { type: 'number', description: 'Number of lines (default 2000).' },
+        limit: { type: 'number', description: 'Number of lines (default: as many as fit).' },
       },
       required: ['file_path'],
     },
@@ -111,21 +129,21 @@ export function readTool(): ToolDef {
         if (stat.size > MAX_BYTES) {
           return { ok: false, output: `file too large (${stat.size} bytes > ${MAX_BYTES})` };
         }
-        const raw = fs.readFileSync(file, 'utf8');
-        const lines = raw.split('\n');
-        const offset = Math.max(1, Number(args.offset) || 1);
-        const limit = Number(args.limit) || 2000;
-        const start = offset - 1;
-        const numbered = lines
-          .slice(start, start + limit)
-          .map((line, index) => {
-            const clipped = line.length > MAX_LINE ? line.slice(0, MAX_LINE) + '…' : line;
-            return `${String(start + index + 1).padStart(6)}→${clipped}`;
-          });
+        const content = fs.readFileSync(file);
+        if (content.subarray(0, 8192).includes(0)) return { ok: false, output: `${file} is not a text file` };
+        const lines = content.toString('utf8').split('\n');
+        const offset = Math.max(1, Math.floor(Number(args.offset)) || 1);
+        if (offset > lines.length) return { ok: false, output: `the file has only ${lines.length} lines` };
+        const shown = numberedLines(lines, offset, offset - 1 + (Number(args.limit) || Infinity));
+        let size = 0;
+        const fit = shown.findIndex((line) => (size += line.length + 1) > MAX_CHARS);
+        if (fit !== -1) shown.length = Math.max(1, fit);
+        const last = offset + shown.length - 1;
         const header = `${path.relative(ctx.workdir, file)} (${lines.length} lines)`;
-        return { ok: true, output: `${header}\n${numbered.join('\n') || '(empty file)'}` };
+        const more = last < lines.length ? `\n[lines ${offset}-${last} of ${lines.length}; continue with offset=${last + 1}]` : '';
+        return { ok: true, output: `${header}\n${content.length ? shown.join('\n') : '(empty file)'}${more}` };
       } catch (error) {
-        return { ok: false, output: (error as Error).message };
+        return { ok: false, output: explain(error, ctx, file) };
       }
     },
     renderCall(args) {
@@ -137,22 +155,72 @@ export function readTool(): ToolDef {
   };
 }
 
-function nameCollisionHint(dir: string, base: string): string {
-  try {
-    const entries = fs.readdirSync(dir).filter((entry) =>
-      entry.toLowerCase().includes(base.toLowerCase().slice(0, 8)),
-    );
-    if (entries.length) return ` Nearby: ${entries.slice(0, 5).join(', ')}`;
-  } catch {
-    /* ignore */
+/**
+ * Models often get only the whitespace wrong, or copy Read's line numbers.
+ * If the lines occur exactly once apart from that, apply the change there and
+ * keep the file's own indentation.
+ */
+function looseEdit(before: string, oldText: string, newText: string): string | undefined {
+  const unnumbered = (text: string): string[] => {
+    const lines = text.replace(/\r/g, '').split('\n');
+    return lines.every((line) => !line.trim() || /^\s*\d+→/.test(line)) ? lines.map((line) => line.replace(/^\s*\d+→/, '')) : lines;
+  };
+  const want = unnumbered(oldText);
+  const put = newText ? unnumbered(newText) : [];
+  if (want.length > 1 && want.at(-1) === '') {
+    want.pop();
+    if (put.at(-1) === '') put.pop();
   }
-  return '';
+  if (!want.some((line) => line.trim())) return undefined;
+  const have = before.split('\n');
+  const places = have.flatMap((_, at) => (want.every((line, k) => have[at + k]?.trim() === line.trim()) ? [at] : []));
+  if (places.length !== 1) return undefined;
+  const [at] = places;
+
+  const indent = (line: string): string => /^[ \t]*/.exec(line)![0];
+  const first = want.findIndex((line) => line.trim());
+  const [theirs, ours] = [indent(have[at + first]), indent(want[first])];
+  let shift: (line: string) => string | undefined;
+  if (theirs.endsWith(ours)) {
+    const extra = theirs.slice(0, theirs.length - ours.length);
+    shift = (line) => extra + line;
+  } else if (ours.endsWith(theirs)) {
+    const extra = ours.slice(0, ours.length - theirs.length);
+    shift = (line) => (line.startsWith(extra) ? line.slice(extra.length) : undefined);
+  } else return undefined;
+  // the same shift must explain every line, or the new text would end up at the wrong depth
+  if (!want.every((line, k) => !line.trim() || indent(shift(line) ?? '\0') === indent(have[at + k]))) return undefined;
+  const moved = put.map((line) => (line.trim() ? shift(line) : line));
+  if (moved.includes(undefined)) return undefined;
+  const cr = have[at].endsWith('\r') ? '\r' : '';
+  have.splice(at, want.length, ...moved.map((line) => line + cr));
+  return have.join('\n');
+}
+
+/** The part of the file that looks most like what the model was searching for. */
+function closest(before: string, oldText: string): string {
+  const lines = before.split('\n');
+  const wanted = oldText.split('\n').map((line) => line.replace(/^\s*\d+→/, '').trim()).filter((line) => line.length > 3);
+  const at = lines.findIndex((line) => wanted.includes(line.trim()));
+  if (at === -1) return ' Read the file to get the exact text.';
+  return ` The closest place in the file now:\n${numberedLines(lines, Math.max(1, at - 2), at + 1 + wanted.length + 3).join('\n')}`;
+}
+
+/** The new state around a change, so the model need not read the file again. */
+function around(before: string, after: string): string {
+  const [a, b] = [before.split('\n'), after.split('\n')];
+  let start = 0;
+  while (start < b.length && a[start] === b[start]) start++;
+  let end = 0;
+  while (end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  const [from, to] = [Math.max(1, start - 1), Math.min(b.length, b.length - end + 2)];
+  return to - from > 60 ? '' : `\n${numberedLines(b, from, to).join('\n')}`;
 }
 
 export function writeTool(): ToolDef {
   return {
     name: 'Write',
-    description: 'Write a complete file (overwrites). Parent directories are created automatically.',
+    description: 'Create a file, or replace all of its content. To change part of an existing file use Edit. Folders are created as needed.',
     permission: 'write',
     parameters: {
       type: 'object',
@@ -178,7 +246,7 @@ export function writeTool(): ToolDef {
         fs.writeFileSync(file, String(args.content ?? ''), 'utf8');
         return { ok: true, output: summary };
       } catch (error) {
-        return { ok: false, output: (error as Error).message };
+        return { ok: false, output: explain(error, ctx, file) };
       }
     },
     renderCall(args) {
@@ -194,13 +262,13 @@ export function editTool(): ToolDef {
   return {
     name: 'Edit',
     description:
-      'Replace an exact string inside a file with new text. The old string must match exactly (including whitespace). Prefer Read first to see exact content.',
+      'Change part of a file: replaces old_string with new_string. Read the file first and copy old_string exactly, without the line numbers, with enough lines around it to occur only once. Returns the changed lines, so there is no need to read the file again.',
     permission: 'write',
     parameters: {
       type: 'object',
       properties: {
-        file_path: { type: 'string' },
-        old_string: { type: 'string', description: 'Exact text to find.' },
+        file_path: { type: 'string', description: 'Path to the file.' },
+        old_string: { type: 'string', description: 'Exact text to find, indentation included.' },
         new_string: { type: 'string', description: 'Replacement text.' },
         replace_all: { type: 'boolean', description: 'Replace every occurrence (default false).' },
       },
@@ -214,7 +282,8 @@ export function editTool(): ToolDef {
       if (args.old_string === args.new_string) {
         return { ok: false, output: 'old_string and new_string are identical' };
       }
-      captureFileHistory(ctx, file);
+      // an empty search text matches between all characters
+      if (!args.old_string) return { ok: false, output: 'old_string is empty; use Write to create a file or replace all of it' };
       try {
         const before = fs.readFileSync(file, 'utf8');
         let oldString = String(args.old_string);
@@ -228,11 +297,11 @@ export function editTool(): ToolDef {
           }
         }
         if (!before.includes(oldString)) {
-          const base = path.basename(file);
-          return {
-            ok: false,
-            output: `old_string not found in ${file}.${nameCollisionHint(ctx.workdir, base)} Read the file first to match exact text.`,
-          };
+          const fixed = args.replace_all ? undefined : looseEdit(before, oldString, newString);
+          if (fixed === undefined) return { ok: false, output: `old_string is not in ${file}.${closest(before, oldString)}` };
+          captureFileHistory(ctx, file);
+          fs.writeFileSync(file, fixed, 'utf8');
+          return { ok: true, output: `edited ${file} (matched apart from whitespace)${around(before, fixed)}` };
         }
         const count = before.split(oldString).length - 1;
         if (count > 1 && !args.replace_all) {
@@ -242,17 +311,18 @@ export function editTool(): ToolDef {
           };
         }
         const after = args.replace_all ? before.split(oldString).join(newString) : before.replace(oldString, () => newString);
+        captureFileHistory(ctx, file);
         fs.writeFileSync(file, after, 'utf8');
-        return { ok: true, output: `edited ${file} (replaced ${args.replace_all ? count : 1} occurrence(s))` };
+        return { ok: true, output: `edited ${file} (replaced ${args.replace_all ? count : 1} occurrence(s))${around(before, after)}` };
       } catch (error) {
-        return { ok: false, output: (error as Error).message };
+        return { ok: false, output: explain(error, ctx, file) };
       }
     },
     renderCall(args) {
       return `Edit(${String(args.file_path || '')})`;
     },
     renderResult(outcome) {
-      return { ok: outcome.ok, text: outcome.output };
+      return { ok: outcome.ok, text: outcome.output.split('\n')[0] };
     },
   };
 }
@@ -260,7 +330,7 @@ export function editTool(): ToolDef {
 export function listDirTool(): ToolDef {
   return {
     name: 'ListDir',
-    description: 'List files in a directory (one level), with sizes. Use Glob for pattern searches.',
+    description: 'List one folder, with file sizes. Use Glob to find files by name and RepoMap for an overview.',
     permission: 'auto',
     parameters: {
       type: 'object',

@@ -1,4 +1,4 @@
-// Batch 3 features: Sleep, ToolSearch, DiscoverSkills, scheduler, output
+// Batch 3 features: Sleep, scheduler, output
 // styles, file history, session title/rewind/export, PowerShell smoke.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { sleepTool, todoTool } from '../src/tools/misc.ts';
-import { toolSearchTool, discoverSkillsTool } from '../src/tools/searchtools.ts';
 import {
   parseSchedule,
   checkDue,
@@ -17,7 +16,7 @@ import {
 import { loadOutputStyles } from '../src/plugins/loader.ts';
 import { captureFileHistory, restoreFileHistory, editTool, writeTool, readTool } from '../src/tools/files.ts';
 import { SessionStore } from '../src/session.ts';
-import type { ToolContext, ToolDef } from '../src/types.ts';
+import type { ToolContext } from '../src/types.ts';
 
 const ctx = (root = process.cwd()): ToolContext => ({
   workdir: root,
@@ -34,39 +33,6 @@ test('Sleep pauses for the requested seconds', async () => {
   assert.equal(outcome.ok, true);
   assert.match(outcome.output, /slept 1s/);
   assert.ok(Date.now() - started >= 900, 'actually waited');
-});
-
-/* ------------------------------------------------------- ToolSearch */
-
-const FAKE_CATALOG: ToolDef[] = [
-  { name: 'Bash', description: 'Run a shell command', permission: 'bash', parameters: { type: 'object', properties: {} }, run: async () => ({ ok: true, output: '' }), renderCall: () => '', renderResult: () => ({ ok: true, text: '' }) },
-  { name: 'mcp__files__read', description: 'MCP file read from the files server', permission: 'mcp', parameters: { type: 'object', properties: {} }, run: async () => ({ ok: true, output: '' }), renderCall: () => '', renderResult: () => ({ ok: true, text: '' }) },
-] as unknown as ToolDef[];
-
-function searchContext(): ToolContext {
-  const context = ctx();
-  context.state.set('catalogRef', FAKE_CATALOG);
-  return context;
-}
-
-test('ToolSearch select: form fetches exact tools', async () => {
-  const out = await toolSearchTool().run({ query: 'select:Bash,mcp__files__read' }, searchContext());
-  assert.match(out.output, /Bash: Run a shell command/);
-  assert.match(out.output, /mcp__files__read/);
-});
-
-test('ToolSearch keyword search ranks name hits first, caps results', async () => {
-  const out = await toolSearchTool().run({ query: 'shell', max_results: 2 }, searchContext());
-  assert.match(out.output, /Bash/);
-  const none = await toolSearchTool().run({ query: 'gibberish-token' }, searchContext());
-  assert.match(none.output, /No matching tools found/);
-});
-
-test('DiscoverSkills lists skills or explains installation', async () => {
-  const empty = await discoverSkillsTool([]).run({}, ctx());
-  assert.match(empty.output, /No skills installed/);
-  const full = await discoverSkillsTool([{ name: 'demo', description: 'demo', file: 'x', dir: 'x', allowedTools: [], userInvocable: true }]).run({}, ctx());
-  assert.match(full.output, /- demo: demo/);
 });
 
 /* -------------------------------------------------------- scheduler */

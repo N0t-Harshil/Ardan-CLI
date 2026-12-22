@@ -5,6 +5,8 @@ import { fullTerminal, printBanner, readUserLine, dim, cyan, green, red, accent,
 import { startRepl } from './repl.ts';
 import { findJob, jobStatus, killJob, listJobs, logFile, reportJob, startJob, waitForJob } from './jobs.ts';
 import { pluginCommand } from './plugins/install.ts';
+import { McpServer } from './tools/mcp.ts';
+import { forgetLogin } from './tools/oauth.ts';
 import {
   autoPickProvider,
   installedOllamaModels,
@@ -59,7 +61,7 @@ ${bold('Subcommands')}
   ardan mcp list              configured MCP servers
   ardan mcp add <name> [--env KEY=value] -- <command> [args...]
   ardan mcp add <name> <https://address> [--header "Authorization: Bearer ..."]
-  ardan mcp remove <name>
+  ardan mcp login | logout | remove <name>
   ardan plugin install <owner/repo[/path] | git url | ./folder>   add skills, commands, agents
   ardan plugin list | update [name] | remove <name>
 
@@ -205,6 +207,28 @@ if (subcommand === 'mcp') {
     console.log(
       green(`✔ MCP server '${name}' saved — restart ardan to connect:\n  ${rest.join(' ')}`),
     );
+    process.exit(0);
+  }
+  if (action === 'login' || action === 'logout') {
+    const name = positional[2];
+    const config = serverMap[name];
+    if (!config?.url) fail(name ? `no web MCP server named '${name}' (see: ardan mcp list)` : `usage: ardan mcp ${action} <name>`);
+    if (action === 'logout') forgetLogin(config.url);
+    else {
+      const server = new McpServer(name, config);
+      try {
+        // the refusal says where to log in and what for
+        await server.connect().then(() => console.log(green('✔ already connected, no login needed')), async (error: Error) => {
+          if (!server.loginChallenge) throw error;
+          await server.login((address) => console.log(`Log in with your browser. If it does not open, go to:\n${address}`));
+          console.log(green(`✔ logged in to '${name}'`));
+        });
+      } catch (error) {
+        fail((error as Error).message);
+      } finally {
+        server.stop();
+      }
+    }
     process.exit(0);
   }
   if (action === 'remove') {

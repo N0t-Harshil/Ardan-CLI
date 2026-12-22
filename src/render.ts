@@ -312,6 +312,10 @@ export class LiveRenderer implements Renderer {
         this.startSpinner('Thinking');
         break;
       }
+      case 'activity': {
+        this.startSpinner(event.text || 'Working');
+        break;
+      }
       case 'text': {
         this.lastOutputWasText = true;
         this.displayText(event.text || '');

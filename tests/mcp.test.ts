@@ -137,7 +137,7 @@ test('MCP over HTTP: session, both reply formats, pages, token from the environm
     assert.equal(seen.at(-1)!.headers['mcp-session-id'], 's1');
     assert.deepEqual(await defs[0].run({}, ctx()), { ok: true, output: 'sunny\n[not shown: image]' });
     assert.equal(sessions, 2, 'an expired session is replaced');
-    await assert.rejects(new McpServer('web', { url }).connect(), /HTTP 401 \(it needs a token/);
+    await assert.rejects(new McpServer('web', { url }).connect(), /it needs a login: \/mcp login web/);
     await assert.rejects(new McpServer('web', { url: 'http://example.com/mcp' }).connect(), /https/);
   } finally {
     server.stop();

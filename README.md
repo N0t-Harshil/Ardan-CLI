@@ -47,11 +47,11 @@ stay in control: every risky action asks for permission first.
 <td align="center" width="25%"><h2>8.1 ms</h2>Ardan's overhead per agent step<br><sub>model → tool → model</sub></td>
 <td align="center" width="25%"><h2>144 ms</h2>cold start<br><sub><code>ardan --version</code></sub></td>
 <td align="center" width="25%"><h2>84 MB</h2>peak memory<br><sub>26-step agent run</sub></td>
-<td align="center" width="25%"><h2>0</h2>runtime dependencies<br><sub>77 KB package</sub></td>
+<td align="center" width="25%"><h2>0</h2>runtime dependencies<br><sub>139 KB package</sub></td>
 </tr>
 <tr>
 <td align="center"><h2>8</h2>LLM providers<br><sub>+ any OpenAI-compatible API</sub></td>
-<td align="center"><h2>35</h2>built-in agent tools<br><sub>+ every MCP server tool</sub></td>
+<td align="center"><h2>27</h2>built-in agent tools<br><sub>+ every MCP server tool</sub></td>
 <td align="center"><h2>38</h2>slash commands<br><sub>sessions, review, rewind…</sub></td>
 <td align="center"><h2>$0</h2>to run offline<br><sub>local models via Ollama</sub></td>
 </tr>
@@ -71,17 +71,18 @@ so the numbers show what Ardan itself adds on top of whichever LLM you use.</sub
   so it can research and propose a plan; switching back to implementation
   requires your approval.
 - **Sub-agents** — the `Task` tool hands a self-contained job to a fresh
-  agent with its own context and tool set, then returns its report.
+  agent with its own context and tool set, then returns its report. Up to
+  five work at the same time.
 - **Goals and todo lists** keep long multi-step tasks on track.
 
-### 🛠️ A full developer toolset (35 built-in tools)
+### 🛠️ A full developer toolset (27 built-in tools)
 | area | what the agent can do |
 |---|---|
 | **Code** | read, write and surgically edit files; glob and regex search; a repo map that ranks files by how much others use them; edit Jupyter notebooks |
 | **Shell** | run Bash or PowerShell; commands still running after 15 s move to the background automatically, with tools to poll, stream or kill them |
 | **Web** | fetch pages as clean text; web search |
 | **Workspace** | isolate risky work in a git worktree; a persistent JavaScript REPL for quick experiments |
-| **Planning** | todo lists, a task tracker, cron-style scheduled prompts, questions back to the user |
+| **Planning** | a checklist you can watch, cron-style scheduled prompts, questions back to the user |
 | **Diagnostics** | real compiler/linter errors from any language server (LSP) |
 | **Integrations** | every tool and resource from connected MCP servers |
 
@@ -189,6 +190,9 @@ When the agent wants to do something risky, you decide:
 <details>
 <summary><b>All slash commands</b></summary>
 
+Typed alone, most commands open a menu: choose with the arrow keys, type to
+search, Esc goes back. `/help` lists them all and runs the one you pick.
+
 | command | purpose |
 |---|---|
 | `/help` | list commands |
@@ -205,8 +209,8 @@ When the agent wants to do something risky, you decide:
 | `/search <query>` | web search, summarized with links |
 | `/sessions` · `/resume [id]` · `/rename <title>` | manage sessions |
 | `/clear` · `/compact` | reset or shrink the conversation |
-| `/tasks` · `/schedule` | tracked tasks, scheduled prompts |
-| `/memory` · `/init` | edit / scaffold `ARDAN.md` project memory |
+| `/tasks` · `/schedule` | checklist and background programs, prompts planned for later |
+| `/memory` · `/init` | project memory: open it, add a line, or have the model study the project and write `ARDAN.md` |
 | `/agents` · `/skills` · `/plugins` · `/hooks` · `/mcp` · `/output-style` | extensions |
 | `/config` · `/doctor` · `/exit` | settings, health check, quit |
 
@@ -280,7 +284,8 @@ ardan plugin update                                            # all, or give a 
 ardan plugin remove webapp-testing
 ```
 
-Inside a session use `/plugins install <source>`; it is active right away. If a
+Inside a session type `/plugins` to browse well-known collections and pick what
+you want, or `/plugins install <source>`; it is active right away. If a
 repository holds several plugins, Ardan lists the ones you can pick.
 
 A plugin is any folder with `skills/`, `commands/`, `agents/` or
@@ -309,7 +314,8 @@ type, and lines starting with `! ` are replaced by that command's output. They
 run only when you use the command, and ask for permission like any shell call.
 
 ### Sub-agents
-`.ardan/agents/auditor.md` — call it via the `Task` tool or list with `/agents`:
+`.ardan/agents/auditor.md` — choose it in `/agents`, or let the model call it with the `Task` tool.
+`/agents` → *Create a new sub-agent* (and the same in `/skills`) writes the file for you:
 
 ```markdown
 ---
@@ -345,6 +351,7 @@ Put any of these in `~/.ardan/` instead to use them in every project.
 ardan mcp add files -- npx -y @modelcontextprotocol/server-filesystem .    # a program on this computer
 ardan mcp add docs https://mcp.example.com/mcp                           # a server on the web
 ardan mcp add work https://mcp.example.com/mcp --header 'Authorization: Bearer ${WORK_TOKEN}'
+ardan mcp login linear     # servers with a browser login (OAuth); logout forgets it
 ardan mcp list
 ```
 
@@ -353,7 +360,11 @@ is not saved (single quotes keep your shell from filling it in). Servers that
 only offer a browser login (OAuth) are not supported yet.
 
 Their tools show up as `mcp__files__<tool>`, their resources through
-`ListMcpResources` / `ReadMcpResource`, and `/mcp` shows connection status.
+`ListMcpResources` / `ReadMcpResource`. In a session, `/mcp` opens a menu to add
+known servers (Context7, Playwright, Linear, Notion, Sentry, Hugging Face), log
+in, reconnect or remove them. Logins are kept in `~/.ardan/mcp-auth.json`, readable
+only by you on Mac and Linux, and renewed on their own. If a server only accepts apps you registered yourself, add
+`"oauth": {"clientId": "...", "callbackPort": 8976}` to it in `settings.json`.
 
 ### Hooks
 
@@ -396,7 +407,8 @@ Engineering choices worth calling out:
   care whether it's talking to Claude over SSE or a local model over NDJSON.
   Failover only happens before the first token, so a half-written answer is
   never duplicated.
-- **Text tool-call fallback.** For models without function calling, a
+- **Text tool-call fallback.** Ollama models without function calling get the
+  tools explained in the prompt instead. For any model, a
   streaming parser spots tool calls written as fenced JSON, runs them, and
   stops them reaching the terminal — even when the JSON is split across
   network chunks — while ordinary code blocks still display normally.

@@ -66,6 +66,26 @@ function toOllamaMessages(messages: ChatMessage[]): Record<string, unknown>[] {
   });
 }
 
+/** Tools as text, for models without tool support. The agent loop reads the calls from the answer. */
+function describeTools(body: Record<string, unknown>, messages: ChatMessage[], tools: ToolDef[]): void {
+  delete body.tools;
+  const list = tools.map((tool) => {
+    const fields = Object.entries(tool.parameters.properties).map(([name, schema]) => {
+      const { type, description } = schema as { type?: string; description?: string };
+      return `    ${name} (${type}${tool.parameters.required?.includes(name) ? ', required' : ''}): ${description || ''}`;
+    });
+    return [`- ${tool.name}: ${tool.description}`, ...fields].join('\n');
+  }).join('\n');
+  const [system, ...rest] = messages[0]?.role === 'system' ? messages : [{ role: 'system' as const, content: '' }, ...messages];
+  body.messages = toOllamaMessages([
+    { ...system, content: `${system.content}\n\nTOOLS\nTo use a tool, reply with only this JSON, one call at a time, and wait for the result:\n{"name": "Read", "arguments": {"file_path": "src/app.js"}}\nWhen you are done, answer in plain text.\n${list}` },
+    // such models know neither tool calls nor tool results
+    ...rest.map((message): ChatMessage => (message.role === 'tool' ? { role: 'user', content: `[tool result] ${message.content}` }
+      : message.toolCalls ? { role: 'assistant', content: [message.content, ...message.toolCalls.map(({ name, args }) => JSON.stringify({ name, arguments: args }))].filter(Boolean).join('\n') }
+        : message)),
+  ]);
+}
+
 export class OllamaProvider implements Provider {
   readonly name = 'ollama';
   readonly model: string;
@@ -74,6 +94,8 @@ export class OllamaProvider implements Provider {
   private readonly maxTokens: number;
 
   lastTokensPerSecond = 0;
+  /** The model has no tool support of its own, so the prompt explains the tools. */
+  private describesTools = false;
 
   constructor(
     meta: ProviderMeta,
@@ -108,13 +130,21 @@ export class OllamaProvider implements Provider {
       }));
     }
 
+    const post = () => postStream(`${this.baseUrl.replace(/\/$/, '')}/api/chat`, JSON.stringify(body), signal);
+    if (tools.length && this.describesTools) describeTools(body, messages, tools);
     let response: { status: number; chunks: AsyncIterable<Buffer> };
+    let detail = '';
     try {
-      response = await postStream(
-        `${this.baseUrl.replace(/\/$/, '')}/api/chat`,
-        JSON.stringify(body),
-        signal,
-      );
+      response = await post();
+      if (response.status === 400) {
+        for await (const part of response.chunks) detail += part.toString('utf8');
+        if (tools.length && !this.describesTools && /does not support tools/.test(detail)) {
+          this.describesTools = true;
+          describeTools(body, messages, tools);
+          detail = '';
+          response = await post();
+        }
+      }
     } catch (error) {
       if (signal.aborted) throw error;
       const code = (error as NodeJS.ErrnoException).code;
@@ -128,8 +158,7 @@ export class OllamaProvider implements Provider {
     }
 
     if (response.status < 200 || response.status >= 300) {
-      let detail = '';
-      for await (const part of response.chunks) detail += part.toString('utf8');
+      if (!detail) for await (const part of response.chunks) detail += part.toString('utf8');
       if (response.status === 404) {
         throw new ProviderError(
           `model '${this.model}' not pulled. Run: ollama pull ${this.model}`,

@@ -410,13 +410,17 @@ interface PickOptions {
   shortcuts?: string;
   /** Typing narrows the list down instead of choosing by number. */
   filter?: boolean;
+  /** Shown above the list; the list then leaves nothing on the screen when it closes. */
+  title?: string;
+  /** Dim text next to each choice. */
+  hints?: string[];
 }
 
 /** Arrow keys, number or a shortcut letter; null when cancelled. Needs a terminal. */
 export const selectOption = (choices: string[], options: PickOptions = {}): Promise<number | null> =>
   withKeyboard(() => pickOne(choices, options));
 
-function pickOne(choices: string[], { shortcuts = '', filter = false }: PickOptions): Promise<number | null> {
+function pickOne(choices: string[], { shortcuts = '', filter = false, title, hints = [] }: PickOptions): Promise<number | null> {
   return new Promise((resolve) => {
     const input = process.stdin;
     const shownAt = Date.now();
@@ -424,18 +428,25 @@ function pickOne(choices: string[], { shortcuts = '', filter = false }: PickOpti
     let search = '';
     let matches = choices.map((_, index) => index);
     let height = 0; // rows above the cursor
+    const flat = choices.map((choice) => choice.replace(/\s+/g, ' '));
+    // hints line up behind the longest label, unless one is very long
+    const column = Math.min(Math.max(...flat.map((choice, index) => (hints[index] ? cells(choice) : 0))), 34, Math.floor(width() / 2));
 
     const draw = (): void => {
-      const room = Math.max(3, Math.min(10, (out.rows || 24) - 6));
+      const room = Math.max(3, Math.min(10, (out.rows || 24) - 7));
       const first = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));
       const rows = matches.slice(first, first + room).map((index, at) => {
-        const text = clip(`${filter ? '' : `${index + 1}. `}${choices[index].replace(/\s+/g, ' ')}`, width() - 6);
-        return first + at === selected ? `  ${highlight(`❯ ${text} `)}` : `    ${text}`;
+        const text = clip(`${filter ? '' : `${index + 1}. `}${flat[index]}`, width() - 6);
+        const gap = ' '.repeat(Math.max(2, column + (filter ? 2 : 5) - cells(text)));
+        const room = width() - 7 - cells(text) - gap.length;
+        const hint = hints[index] && room > 8 ? dim(`${gap}${clip(hints[index].replace(/\s+/g, ' '), room)}`) : '';
+        return first + at === selected ? `  ${highlight(`❯ ${text} `)}${hint.replace(' ', '')}` : `    ${text}${hint}`;
       });
       if (!matches.length) rows.push(dim('    nothing matches'));
       if (filter && choices.length > room) rows.unshift(`  ${search ? accent(clip(search, width() - 6)) : dim('type to search')}`);
+      if (title) rows.unshift('', `  ${bold(accent(clip(title, width() - 4)))}`);
       const count = matches.length > room ? `${selected + 1}/${matches.length} · ` : '';
-      rows.push(dim(clip(`  ${count}↑↓ enter to choose · esc to cancel`, width() - 1)));
+      rows.push(dim(clip(`  ${count}↑↓ enter to choose · esc to ${title ? 'go back' : 'cancel'}`, width() - 1)));
       out.write(`${height ? `\x1b[${height}A` : ''}\r\x1b[J${rows.join('\n')}`);
       height = rows.length - 1;
     };
@@ -443,7 +454,7 @@ function pickOne(choices: string[], { shortcuts = '', filter = false }: PickOpti
       input.removeListener('keypress', onKey);
       input.removeListener('end', onEnd);
       releaseKeyboard();
-      out.write(`${height ? `\x1b[${height}A` : ''}\r\x1b[J\x1b[?25h  ${dim(value === null ? '✖ cancelled' : `❯ ${clip(choices[value], width() - 6)}`)}\n`);
+      out.write(`${height ? `\x1b[${height}A` : ''}\r\x1b[J\x1b[?25h${title ? '' : `  ${dim(value === null ? '✖ cancelled' : `❯ ${clip(choices[value], width() - 6)}`)}\n`}`);
       resolve(value);
     };
     const onEnd = (): void => finish(null);
@@ -468,7 +479,10 @@ function pickOne(choices: string[], { shortcuts = '', filter = false }: PickOpti
         else if (text && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(text)) search += text;
         else return;
         const words = search.toLowerCase().split(/\s+/);
-        matches = choices.flatMap((choice, index) => (words.every((word) => choice.toLowerCase().includes(word)) ? [index] : []));
+        matches = choices.flatMap((choice, index) => (words.every((word) => `${choice} ${hints[index] || ''}`.toLowerCase().includes(word)) ? [index] : []));
+        // a match in the name beats one in the description
+        const named = (index: number): number => (words.every((word) => choices[index].toLowerCase().includes(word)) ? 0 : 1);
+        matches.sort((a, b) => named(a) - named(b));
         selected = 0;
         return draw();
       }

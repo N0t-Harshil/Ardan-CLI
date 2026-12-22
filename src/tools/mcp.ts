@@ -1,6 +1,7 @@
 // Minimal MCP client (JSON-RPC 2.0): programs over stdio, web servers over Streamable HTTP.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ProviderError } from '../types.ts';
+import { accessToken, login, safeUrl } from './oauth.ts';
 import { streamSse } from '../providers/sse.ts';
 import type { McpServerConfig, ToolContext, ToolDef, ToolOutcome } from '../types.ts';
 
@@ -19,7 +20,9 @@ export class McpServer {
   private buffer = '';
   private readonly pending = new Map<number, (message: any | null) => void>();
   readonly serverName: string;
-  private readonly config: McpServerConfig;
+  readonly config: McpServerConfig;
+  /** Set when the server answered that it wants a login. */
+  loginChallenge?: string;
   /** Web servers: what `initialize` answered, repeated on every request. */
   private session: Record<string, string> = {};
   private lastError = '';
@@ -30,7 +33,7 @@ export class McpServer {
   }
 
   async connect(): Promise<McpToolInfo[]> {
-    if (this.config.url) this.checkUrl(this.config.url);
+    if (this.config.url) safeUrl(this.config.url);
     else this.start();
     await this.initialize();
     const tools: McpToolInfo[] = [];
@@ -60,11 +63,11 @@ export class McpServer {
     await this.notify('notifications/initialized');
   }
 
-  /** Headers carry tokens, so they only travel encrypted or within this machine. */
-  private checkUrl(address: string): void {
-    const { protocol, hostname } = new URL(address);
-    const local = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
-    if (protocol !== 'https:' && !(protocol === 'http:' && local)) throw this.failure('the address must start with https://');
+  /** Log in with the browser. Connect again afterwards. */
+  async login(show: (address: string) => void, signal?: AbortSignal): Promise<void> {
+    if (!this.config.url) throw new Error('this server is a program on your computer and needs no login');
+    await login(this.config.url, this.loginChallenge || '', { oauth: this.config.oauth, show, signal });
+    this.loginChallenge = undefined;
   }
 
   private start(): void {
@@ -171,21 +174,34 @@ export class McpServer {
   }
 
   private async post(message: object, timeoutMs: number, method = 'POST'): Promise<Response> {
+    const { session } = this; // stop() clears it while this is under way
     const custom = Object.entries(this.config.headers || {}).map(([name, value]) => [
       name, value.replace(/\$\{(\w+)\}/g, (_, variable) => process.env[variable] || ''),
     ]);
-    return await fetch(this.config.url!, {
+    const url = this.config.url!;
+    const send = (token?: string): Promise<Response> => fetch(url, {
       method,
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...Object.fromEntries(custom),
-        ...this.session,
+        ...session,
       },
       body: method === 'POST' ? JSON.stringify(message) : undefined,
       redirect: 'error', // a redirect would carry the headers to another address
       signal: AbortSignal.timeout(timeoutMs),
     });
+    const token = await accessToken(url);
+    const response = await send(token);
+    if (response.status !== 401) return response;
+    const renewed = token && (await accessToken(url, token));
+    if (renewed) {
+      await response.body?.cancel();
+      return await send(renewed);
+    }
+    this.loginChallenge = response.headers.get('www-authenticate') || 'Bearer';
+    return response;
   }
 
   private async requestHttp(method: string, params: Record<string, unknown>, timeoutMs: number, retried = false): Promise<any | null> {
@@ -199,8 +215,7 @@ export class McpServer {
       }
       if (!response.ok || !response.body) {
         const detail = (await response.text()).replace(/\s+/g, ' ').slice(0, 200);
-        const hint = response.status === 401 || response.status === 403 ? ' (it needs a token: ardan mcp add <name> <url> --header "Authorization: Bearer ...")' : '';
-        return { error: { message: `HTTP ${response.status}${hint} ${detail}`.trim() } };
+        return { error: { message: response.status === 401 ? `it needs a login: /mcp login ${this.serverName}` : `HTTP ${response.status} ${detail}`.trim() } };
       }
       const session = response.headers.get('mcp-session-id');
       if (method === 'initialize' && session) this.session['MCP-Session-Id'] = session;

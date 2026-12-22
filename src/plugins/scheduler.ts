@@ -93,6 +93,9 @@ export function checkDue(workdir: string, now = new Date()): ScheduledTask[] {
   return due;
 }
 
+export const scheduleLabel = (task: ScheduledTask): string =>
+  `${task.kind === 'every' ? `every ${task.minutes}m` : task.kind === 'daily' ? `daily ${task.time}` : `at ${task.at}`}${task.recurring ? '' : ' (once)'}`;
+
 export const MAX_SCHEDULED_TASKS = 50;
 
 export function cronTools(): ToolDef[] {
@@ -148,7 +151,7 @@ export function cronTools(): ToolDef[] {
         ok: true,
         output: tasks
           .map((task) =>
-            `- ${task.id} ${task.kind === 'every' ? `every ${task.minutes}m` : task.kind === 'daily' ? `daily ${task.time}` : `at ${task.at}`}${task.recurring ? '' : ' (once)'}: ${task.prompt.slice(0, 70)}`,
+            `- ${task.id} ${scheduleLabel(task)}: ${task.prompt.slice(0, 70)}`,
           )
           .join('\n'),
       };

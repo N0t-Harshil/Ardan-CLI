@@ -2,7 +2,7 @@
 // Bash / PowerShell (openclaude task framework). Monitor additionally
 // streams new stdout to the REPL poller line-by-line while running.
 import type { ToolContext, ToolDef, ToolOutcome } from '../types.ts';
-import { bgRegistry, defaultShell, killTree, spawnManagedTask, truncate, type BgTask } from './bash.ts';
+import { bgRegistry, modelShell, killTree, spawnManagedTask, truncate, type BgTask } from './bash.ts';
 
 const POLL_MS = 200;
 
@@ -117,7 +117,7 @@ export function monitorTool(): ToolDef {
       if (!command) return { ok: false, output: 'command is required' };
       const timeoutSec = Math.min(Number(args.timeout) || 1800, 7200);
       const { task } = spawnManagedTask({
-        ...defaultShell(),
+        ...modelShell(),
         command,
         ctx,
         timeoutSec,

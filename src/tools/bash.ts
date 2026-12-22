@@ -3,7 +3,9 @@
 // foreground command migrates into the background registry after a short
 // budget; run_in_background registers immediately; TaskOutput/TaskStop and
 // the Monitor tool build on the same registry.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ToolContext, ToolDef, ToolOutcome } from '../types.ts';
 
 const MAX_OUTPUT = 10_000;
@@ -86,8 +88,9 @@ export function killTree(pid: number): void {
 
 function truncate(text: string, max = MAX_OUTPUT): string {
   if (text.length <= max) return text;
-  const head = text.slice(0, Math.floor(max * 0.6));
-  const tail = text.slice(-Math.floor(max * 0.25));
+  // errors and test results are at the end
+  const head = text.slice(0, Math.floor(max * 0.3));
+  const tail = text.slice(-Math.floor(max * 0.65));
   return `${head}\n...[output truncated, ${text.length - max} chars removed]...\n${tail}`;
 }
 export { truncate };
@@ -100,8 +103,8 @@ export interface ManagedSpawnOptions {
   timeoutSec: number;
   /** Register immediately (run_in_background / Monitor); resolves the receipt at once. */
   registerNow?: boolean;
-  /** Foreground: migrate into the registry after AUTO_BG_SECONDS if still running. */
-  allowMigration?: boolean;
+  /** Foreground: move to the background after this many seconds if still running. */
+  migrateAfter?: number;
 }
 
 export interface ManagedTask {
@@ -123,8 +126,8 @@ const BG_RECEIPT = (id: string, command: string): ToolOutcome => ({
  * Single engine for Bash / PowerShell / Monitor:
  * - registerNow: task registered immediately, receipt resolved at once,
  *   no timeout kill (own its cap externally).
- * - foreground with allowMigration: registers and reports a background
- *   receipt if the command still runs after AUTO_BG_SECONDS.
+ * - foreground with migrateAfter: registers and reports a background
+ *   receipt if the command still runs after that many seconds.
  * - plain foreground: buffered output, timeout kill, abort kill.
  */
 export function spawnManagedTask(opts: ManagedSpawnOptions): ManagedTask {
@@ -177,7 +180,7 @@ export function spawnManagedTask(opts: ManagedSpawnOptions): ManagedTask {
       }, timeoutSec * 1000);
 
   const migrateTimer =
-    opts.allowMigration && !opts.registerNow
+    opts.migrateAfter && !opts.registerNow
       ? setTimeout(() => {
           if (settled || ctx.signal.aborted) return;
           tasks.set(id, task);
@@ -187,11 +190,11 @@ export function spawnManagedTask(opts: ManagedSpawnOptions): ManagedTask {
           settle({
             ok: true,
             output:
-              `Command still running after ${AUTO_BG_SECONDS}s — moved to background with ID ${id}.\n` +
+              `Command still running after ${opts.migrateAfter}s — moved to background with ID ${id}.\n` +
               `Retrieve output with TaskOutput (task_id: ${id}); kill it with TaskStop. ` +
               `You will be notified when it finishes.`,
           });
-        }, AUTO_BG_SECONDS * 1000)
+        }, opts.migrateAfter * 1000)
       : null;
 
   child.on('error', (error) => {
@@ -217,7 +220,7 @@ export function spawnManagedTask(opts: ManagedSpawnOptions): ManagedTask {
       ok: code === 0 && !killed,
       output: killed
         ? truncate(combined) + '\n[command was interrupted/killed]'
-        : truncate(combined) || `(exited with code ${code})`,
+        : !combined ? `(exited with code ${code})` : `${truncate(combined)}${code ? `\n[exit code ${code}]` : ''}`,
     });
   });
 
@@ -225,23 +228,52 @@ export function spawnManagedTask(opts: ManagedSpawnOptions): ManagedTask {
   return { task, wait };
 }
 
-/** Default shell invocation pair for the current platform. */
+let gitBash: string | undefined;
+
+/**
+ * The shell for commands a model writes. Models write bash, so on Windows use
+ * the one that comes with Git. Not any bash on PATH: that may be WSL, which
+ * sees another file system. '' = there is none, use cmd.exe.
+ */
+function findGitBash(): string {
+  if (gitBash !== undefined) return gitBash;
+  const roots = [process.env.ProgramFiles, process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs')].flatMap((root) => (root ? [path.join(root, 'Git')] : []));
+  try {
+    // <Git>/mingw64/libexec/git-core
+    roots.unshift(path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true, timeout: 5_000 }).trim(), '../../..'));
+  } catch {
+    /* no git on PATH */
+  }
+  return (gitBash = roots.map((root) => path.join(root, 'bin', 'bash.exe')).find((file) => fs.existsSync(file)) || '');
+}
+
+export function modelShell(): { shell: string; argsPrefix: string[] } {
+  const bash = process.platform === 'win32' && findGitBash();
+  return bash ? { shell: bash, argsPrefix: ['-c'] } : defaultShell();
+}
+
+/** The system's own shell, for commands the user writes. */
 export function defaultShell(): { shell: string; argsPrefix: string[] } {
   return process.platform === 'win32'
     ? { shell: 'cmd.exe', argsPrefix: ['/d', '/s', '/c'] }
     : { shell: 'bash', argsPrefix: ['-c'] };
 }
 
+/** Below the usual patience a timeout means "stop it then"; above it, "wait that long". */
+function patience(args: Record<string, unknown>): { timeoutSec: number; migrateAfter: number } {
+  const seconds = Math.min(Number(args.timeout) || AUTO_BG_SECONDS, 600);
+  return { timeoutSec: seconds < AUTO_BG_SECONDS ? seconds : 660, migrateAfter: Math.max(AUTO_BG_SECONDS, seconds) };
+}
+
 export function bashTool(): ToolDef {
   const tool: ToolDef = {
     name: 'Bash',
     description:
-      'Run a shell command in the working directory and get its output. ' +
-      'Use for git, builds, package management, running scripts and tests. ' +
-      'Avoid interactive commands. For long or blocking commands (dev servers, ' +
-      'watchers, large installs, long sleeps) set run_in_background=true and ' +
-      'poll with TaskOutput instead. Commands still running after 15 seconds ' +
-      'automatically move to the background and return a task id.',
+      'Run a shell command in the project folder: git, builds, tests, package managers, scripts. ' +
+      'To read, search or change files use Read, Grep, Glob and Edit instead. ' +
+      'Every call starts in the project folder, and nothing can be typed into it, so pass flags like --yes. ' +
+      `A command still running after ${AUTO_BG_SECONDS} seconds moves to the background; give builds and test runs a timeout to wait longer. ` +
+      'For servers and watchers set run_in_background.',
     permission: 'bash',
     parameters: {
       type: 'object',
@@ -249,7 +281,7 @@ export function bashTool(): ToolDef {
         command: { type: 'string', description: 'The shell command to run.' },
         timeout: {
           type: 'number',
-          description: 'Optional timeout in seconds (default 120).',
+          description: `Seconds to wait before it moves to the background (default ${AUTO_BG_SECONDS}, at most 600).`,
         },
         run_in_background: {
           type: 'boolean',
@@ -261,16 +293,14 @@ export function bashTool(): ToolDef {
     async run(args, ctx) {
       const command = String(args.command || '').trim();
       if (!command) return { ok: false, output: 'command is required' };
-      const timeoutSec = Math.min(Number(args.timeout) || 120, 600);
-      const { shell, argsPrefix } = defaultShell();
+      const { shell, argsPrefix } = modelShell();
       const { wait } = spawnManagedTask({
         shell,
         argsPrefix,
         command,
         ctx,
-        timeoutSec,
+        ...patience(args),
         registerNow: Boolean(args.run_in_background),
-        allowMigration: true,
       });
       return await wait;
     },
@@ -295,16 +325,14 @@ export function powershellTool(): ToolDef {
   return {
     name: 'PowerShell',
     description:
-      'Run a Windows PowerShell command (powershell.exe -NoProfile -NonInteractive). ' +
-      'Prefer for object-pipeline work with files, the registry or processes, or when shell syntax needs PowerShell. ' +
-      'Avoid Read-Host (non-interactive). For long commands use run_in_background and TaskOutput; ' +
-      'commands still running after 15 seconds move to the background automatically.',
+      'Run a Windows PowerShell 5.1 command. Only for things Bash cannot do: the registry, Windows services, .NET objects. ' +
+      'Works like Bash otherwise (timeout, run_in_background).',
     permission: 'bash',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', description: 'PowerShell script to execute.' },
-        timeout: { type: 'number', description: 'Optional timeout in seconds (default 120).' },
+        timeout: { type: 'number', description: 'Seconds to wait before it moves to the background.' },
         run_in_background: { type: 'boolean', description: 'Run without waiting; returns a task id.' },
       },
       required: ['command'],
@@ -312,15 +340,13 @@ export function powershellTool(): ToolDef {
     async run(args, ctx) {
       const command = String(args.command || '').trim();
       if (!command) return { ok: false, output: 'command is required' };
-      const timeoutSec = Math.min(Number(args.timeout) || 120, 600);
       const { wait } = spawnManagedTask({
         shell: 'powershell.exe',
         argsPrefix: ['-NoProfile', '-NonInteractive', '-Command'],
         command,
         ctx,
-        timeoutSec,
+        ...patience(args),
         registerNow: Boolean(args.run_in_background),
-        allowMigration: true,
       });
       return await wait;
     },

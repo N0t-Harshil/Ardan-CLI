@@ -1,11 +1,11 @@
 // Inspection tools: RepoMap, NodeRepl (persistent JS sandbox), NotebookEdit,
-// CtxInspect, ListMcpResources.
+// ListMcpResources.
 import fs from 'node:fs';
 import path from 'node:path';
 import util from 'node:util';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
-import type { ChatMessage, ToolContext, ToolDef, ToolOutcome } from '../types.ts';
+import type { ToolContext, ToolDef, ToolOutcome } from '../types.ts';
 import { WORKDIR_IGNORES } from '../types.ts';
 import { codeMap } from '../utils/codemap.ts';
 import { walk } from './globgrep.ts';
@@ -227,42 +227,6 @@ export function notebookEditTool(): ToolDef {
     },
     renderResult(outcome) {
       return { ok: outcome.ok, text: outcome.output };
-    },
-  };
-}
-
-/* ---------------------------------------------------------- CtxInspect */
-
-export function ctxInspectTool(): ToolDef {
-  return {
-    name: 'CtxInspect',
-    description: 'Inspect the current conversation context: message counts, estimated token usage.',
-    permission: 'auto',
-    parameters: { type: 'object', properties: {}, required: [] },
-    async run(_args, ctx) {
-      const history = (ctx.state.get('historyRef') as ChatMessage[]) || [];
-      let chars = 0;
-      const byRole: Record<string, number> = {};
-      for (const message of history) {
-        byRole[message.role] = (byRole[message.role] || 0) + 1;
-        chars += message.content.length;
-      }
-      const toolNames = (ctx.state.get('toolNames') as string[]) || [];
-      const estimate = Math.round(chars / 4);
-      return {
-        ok: true,
-        output: [
-          `messages: ${history.length}  (${Object.entries(byRole).map(([role, count]) => `${role}:${count}`).join(', ')})`,
-          `characters: ${chars}  ~tokens: ${estimate}`,
-          `tools in catalog: ${toolNames.length}`,
-        ].join('\n'),
-      };
-    },
-    renderCall() {
-      return 'CtxInspect()';
-    },
-    renderResult(outcome) {
-      return { ok: outcome.ok, text: outcome.output.split('\n')[0] };
     },
   };
 }

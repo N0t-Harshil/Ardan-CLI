@@ -96,35 +96,70 @@ function checkName(name: string): string {
   return name;
 }
 
+/** The folder a source stands for, cloned below `temp` when it is a repository. */
+function fetchSource(source: string, parsed: ReturnType<typeof parseSource>, temp: string): { dir: string; fallback: string; record: PluginRecord } {
+  let dir: string;
+  let fallback: string;
+  const record: PluginRecord = { source };
+  if ('local' in parsed) {
+    dir = parsed.local;
+    fallback = path.basename(dir);
+    record.source = dir; // so `update` works from any folder
+  } else {
+    const clone = path.join(temp, 'repo');
+    git(['clone', '--quiet', '--depth', '1', '--', parsed.url, clone]);
+    record.commit = git(['-C', clone, 'rev-parse', '--short', 'HEAD']);
+    dir = path.resolve(clone, parsed.subpath);
+    if (dir !== clone && !dir.startsWith(clone + path.sep)) throw new Error('path leaves the repository');
+    fallback = path.basename(parsed.subpath || parsed.url).replace(/\.git$/, '');
+  }
+  if (!fs.existsSync(dir)) throw new Error(`no such folder: ${'local' in parsed ? dir : parsed.subpath}`);
+  return { dir, fallback, record };
+}
+
+/** The source of a folder inside another source. */
+const within = (source: string, sub: string): string =>
+  `${source.replace(/\/$/, '')}${/^(https|ssh|git@)/.test(source) && !source.includes('#') ? '#' : '/'}${sub}`;
+
+/** Everything a source offers: all of it, and each plugin or skill inside. */
+export async function listInstallable(source: string): Promise<Array<{ source: string; name: string; hint: string }>> {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ardan-plugin-'));
+  try {
+    const { dir } = fetchSource(source, parseSource(source), temp);
+    const about = (folder: string): string => {
+      try {
+        return String(JSON.parse(fs.readFileSync(path.join(folder, '.claude-plugin', 'plugin.json'), 'utf8')).description || '');
+      } catch {
+        const skill = path.join(folder, 'SKILL.md');
+        return fs.existsSync(skill) ? parseFrontmatter(fs.readFileSync(skill, 'utf8')).data.description || '' : '';
+      }
+    };
+    const whole = describe(dir);
+    const parts = [
+      ...(whole.length ? [{ source, name: 'All of it', hint: whole.join('; ') }] : []),
+      ...findNested(dir).map((sub) => ({ source: within(source, sub), name: sub, hint: about(path.join(dir, sub)) || describe(path.join(dir, sub)).join('; ') })),
+    ];
+    if (!parts.length) throw new Error('nothing to install there: expected SKILL.md, skills/, commands/, agents/ or output-styles/');
+    return parts;
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 export type Confirm = (summary: string) => Promise<boolean>;
 
 export async function installPlugin(source: string, confirm: Confirm): Promise<string> {
   const parsed = parseSource(source);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ardan-plugin-'));
   try {
-    let dir: string;
-    let fallback: string;
-    const record: PluginRecord = { source };
-    if ('local' in parsed) {
-      dir = parsed.local;
-      fallback = path.basename(dir);
-      record.source = dir; // so `update` works from any folder
-    } else {
-      const clone = path.join(temp, 'repo');
-      git(['clone', '--quiet', '--depth', '1', '--', parsed.url, clone]);
-      record.commit = git(['-C', clone, 'rev-parse', '--short', 'HEAD']);
-      dir = path.resolve(clone, parsed.subpath);
-      if (dir !== clone && !dir.startsWith(clone + path.sep)) throw new Error('path leaves the repository');
-      fallback = path.basename(parsed.subpath || parsed.url).replace(/\.git$/, '');
-    }
-    if (!fs.existsSync(dir)) throw new Error(`no such folder: ${'local' in parsed ? dir : parsed.subpath}`);
+    const { dir, fallback, record } = fetchSource(source, parsed, temp);
 
     const contents = describe(dir);
     if (!contents.length) {
       const nested = findNested(dir);
       throw new Error(
         nested.length
-          ? `no plugin at the top level, but these can be installed:\n${nested.slice(0, 40).map((sub) => `  ${source.replace(/\/$/, '')}${/^(https|ssh|git@)/.test(source) && !source.includes('#') ? '#' : '/'}${sub}`).join('\n')}`
+          ? `no plugin at the top level, but these can be installed:\n${nested.slice(0, 40).map((sub) => `  ${within(source, sub)}`).join('\n')}`
           : 'nothing to install: expected SKILL.md, skills/, commands/, agents/ or output-styles/',
       );
     }

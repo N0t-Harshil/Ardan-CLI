@@ -1,12 +1,12 @@
-// Inspection tools: NodeRepl persistence, NotebookEdit, CtxInspect, Skill.
+// Inspection tools: NodeRepl persistence, NotebookEdit, Skill.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { nodeReplTool, notebookEditTool, ctxInspectTool, repoMapTool } from '../src/tools/inspect.ts';
+import { nodeReplTool, notebookEditTool, repoMapTool } from '../src/tools/inspect.ts';
 import { skillTool } from '../src/tools/skillstool.ts';
-import type { ChatMessage, ToolContext } from '../src/types.ts';
+import type { ToolContext } from '../src/types.ts';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ardan-inspect-'));
 const state = new Map<string, unknown>();
@@ -71,20 +71,6 @@ test('NotebookEdit edits, inserts and deletes cells', async () => {
   const del = await notebookEditTool().run({ notebook_path: notebook, cell: 2, delete: true }, ctx());
   assert.equal(del.ok, true);
   assert.equal(JSON.parse(fs.readFileSync(notebook, 'utf8')).cells.length, 2);
-});
-
-test('CtxInspect reports context composition from shared state', async () => {
-  const history: ChatMessage[] = [
-    { role: 'system', content: 'system prompt here' },
-    { role: 'user', content: 'hello hello hello' },
-  ];
-  state.set('historyRef', history);
-  state.set('toolNames', ['Read', 'Bash']);
-  const outcome = await ctxInspectTool().run({}, ctx());
-  assert.equal(outcome.ok, true);
-  assert.match(outcome.output, /messages: 2/);
-  assert.match(outcome.output, /system:1, user:1|user:1, system:1/);
-  assert.match(outcome.output, /tools in catalog: 2/);
 });
 
 test('RepoMap maps the project tree with counts', async () => {
