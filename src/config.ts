@@ -61,6 +61,7 @@ export function loadSettings(): Settings {
     permissionRules: stored.permissionRules || {},
     statusLine: typeof stored.statusLine === 'string' ? stored.statusLine : undefined,
     bell: stored.bell !== false,
+    theme: stored.theme === 'light' ? 'light' : 'dark',
     contextTokens: Number(stored.contextTokens) || undefined,
     agentRouting: stored.agentRouting || {},
   } satisfies Settings;

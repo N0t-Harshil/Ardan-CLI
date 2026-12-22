@@ -14,6 +14,15 @@ export interface Extras {
   permissionRules: NonNullable<Settings['permissionRules']>;
 }
 
+/** What one project or plugin brings; nothing in it runs before the user agrees. */
+export interface Bundle extends Extras {
+  /** Its folder. */
+  id: string;
+  label: string;
+  /** Plugins only hold their own files, so any change there counts. */
+  whole: boolean;
+}
+
 const readJson = (file: string): any => {
   if (!fs.existsSync(file)) return undefined;
   try {
@@ -24,13 +33,13 @@ const readJson = (file: string): any => {
 };
 
 /** Ardan's flat list, or the published plugin format with a list of hooks per matcher. */
-export function normalizeHooks(raw: unknown, plugin?: string): Record<string, HookEntry[]> {
+export function normalizeHooks(raw: unknown, plugin?: string, from = plugin): Record<string, HookEntry[]> {
   const out: Record<string, HookEntry[]> = {};
   for (const [event, groups] of Object.entries((raw && typeof raw === 'object' ? raw : {}) as Record<string, any>)) {
     for (const group of Array.isArray(groups) ? groups : []) {
       for (const hook of Array.isArray(group?.hooks) ? group.hooks : [group]) {
         if (typeof hook?.command !== 'string' || (hook.type && hook.type !== 'command')) continue;
-        (out[event] ||= []).push({ matcher: group.matcher || undefined, command: hook.command, timeout: Number(hook.timeout) || undefined, plugin });
+        (out[event] ||= []).push({ matcher: group.matcher || undefined, command: hook.command, timeout: Number(hook.timeout) || undefined, plugin, from });
       }
     }
   }
@@ -68,31 +77,66 @@ export const describeExtras = ({ hooks, mcpServers }: Pick<Extras, 'hooks' | 'mc
 /* ------------------------------------------------------------ project */
 
 /** <project>/.ardan/settings.json and <project>/.mcp.json. */
-export function projectExtras(workdir: string): Extras {
+export function projectBundle(workdir: string): Bundle {
   const settings = readJson(path.join(workdir, '.ardan', 'settings.json')) || {};
+  const id = path.resolve(workdir);
   return {
-    hooks: normalizeHooks(settings.hooks),
+    id,
+    label: 'this project',
+    whole: false,
+    hooks: normalizeHooks(settings.hooks, undefined, id),
     mcpServers: { ...readJson(path.join(workdir, '.mcp.json'))?.mcpServers, ...settings.mcpServers },
     permissionRules: settings.permissionRules || {},
   };
 }
 
-/** What a project asks for beyond what is always safe (deny rules). */
-export const projectRequests = (extras: Extras): string[] => [
+/** What it asks for beyond what is always safe (deny rules). */
+export const requestsOf = (extras: Extras): string[] => [
   ...describeExtras(extras),
   ...(extras.permissionRules.allow || []).map((rule) => visible(`allows without asking: ${rule}`)),
 ];
 
 const trustFile = (): string => path.join(configDir(), 'trusted.json');
-// any change to what would run asks again
-const fingerprint = (extras: Extras): string => crypto.createHash('sha256').update(JSON.stringify(projectRequests(extras).concat(JSON.stringify(extras)))).digest('hex');
 const readTrust = (): Record<string, string> => readJson(trustFile()) || {};
 
-export const isTrusted = (workdir: string, extras: Extras): boolean => readTrust()[path.resolve(workdir)] === fingerprint(extras);
-export function trustProject(workdir: string, extras: Extras): void {
-  fs.mkdirSync(configDir(), { recursive: true });
-  fs.writeFileSync(trustFile(), JSON.stringify({ ...readTrust(), [path.resolve(workdir)]: fingerprint(extras) }, null, 2));
+/** The files a command line names, and package.json for the scripts in it. */
+function namedFiles(bundle: Bundle): string[] {
+  const commands = [
+    ...Object.values(bundle.hooks).flat().map((hook) => hook.command),
+    ...Object.values(bundle.mcpServers).flatMap((server) => [server.command || '', ...(server.args || [])]),
+  ];
+  const words = commands.flatMap((command) => [command, ...command.split(/[\s"'=;&|()<>]+/)]).filter(Boolean);
+  return [...new Set([...words, 'package.json'].map((word) => path.resolve(bundle.id, word)))].filter((file) => {
+    const inside = path.relative(bundle.id, file);
+    return inside && !inside.startsWith('..') && !path.isAbsolute(inside) && fs.statSync(file, { throwIfNoEntry: false })?.isFile();
+  });
 }
+
+/**
+ * Changes when what would run changes: the commands, and the scripts they start.
+ * shortcut: a project script that loads other files is not followed; hash the
+ * whole project if that ever matters more than being asked after every edit.
+ */
+export function fingerprint(bundle: Bundle): string {
+  const files = bundle.whole
+    ? (fs.readdirSync(bundle.id, { recursive: true }) as string[]).map((name) => path.join(bundle.id, name)).filter((file) => path.basename(file) !== '.ardan-plugin.json' && fs.statSync(file).isFile())
+    : namedFiles(bundle);
+  const hash = crypto.createHash('sha256').update(JSON.stringify([bundle.hooks, bundle.mcpServers, bundle.permissionRules]));
+  for (const file of files.sort()) hash.update(`\0${file}\0`).update(fs.readFileSync(file));
+  return hash.digest('hex');
+}
+
+export const isTrusted = (bundle: Bundle): boolean => readTrust()[bundle.id] === fingerprint(bundle);
+/** Remember (or forget) the user's yes, for exactly what is there now. */
+export function setTrust(bundle: Bundle, trusted: boolean): void {
+  const { [bundle.id]: _old, ...others } = readTrust();
+  fs.mkdirSync(configDir(), { recursive: true });
+  fs.writeFileSync(trustFile(), JSON.stringify(trusted ? { ...others, [bundle.id]: fingerprint(bundle) } : others, null, 2));
+}
+
+/** The environment without keys and passwords, for programs the user did not set up. */
+export const withoutSecrets = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(env).filter(([name]) => !/KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH/i.test(name)));
 
 /* ------------------------------------------------------------- memory */
 

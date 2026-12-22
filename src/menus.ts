@@ -283,6 +283,7 @@ const menus: Record<string, (state: MenuState) => Promise<Choice>> = {
     ['Plan mode', planMode ? 'on' : 'off', `/plan ${planMode ? 'off' : 'on'}`],
     ['Check after edits', check || 'off', '/check'],
     ['Answer style', '', '/output-style'],
+    ['Colours', settings.theme || 'dark', '/theme'],
     ['Sound when done or asking', settings.bell === false ? 'off' : 'on', `/config bell ${settings.bell === false ? 'on' : 'off'}`],
     ['Open the settings file', 'everything else', '/config open'],
   ], false),

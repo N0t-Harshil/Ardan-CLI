@@ -1,5 +1,6 @@
 // What makes tools easy for a model: useful errors, forgiving input, nothing cut silently.
 import { test } from 'node:test';
+import { clipCells } from '../src/ui.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -193,6 +194,24 @@ test('an Ollama model without tool support gets the tools explained instead', as
     server.close();
     server.closeAllConnections();
   }
+});
+
+test('rows of the live area are cut by screen width, not by characters', () => {
+  assert.equal(clipCells('short', 10), 'short');
+  assert.equal(clipCells('日本語テスト', 7), '日本語…');
+  assert.equal(clipCells('abcdefgh', 5), 'abcd…');
+});
+
+test('a no with an explanation reaches the model', async () => {
+  const seen: string[] = [];
+  const tool: any = { name: 'Bash', description: '', permission: 'bash', parameters: { type: 'object', properties: {} }, run: async () => assert.fail('must not run'), renderCall: () => 'Bash(x)', renderResult: (outcome: any) => ({ ok: outcome.ok, text: outcome.output }) };
+  let turn = 0;
+  const provider: any = { name: 'x', model: 'm', async *stream() {
+    if (!turn++) yield { type: 'tool_call', call: { id: 'a', name: 'Bash', args: {} } };
+    else yield { type: 'text', text: 'ok' };
+  } };
+  await runAgentLoop({ provider, tools: [tool], history: [], input: 'go', workdir: '.', permissionGate: async () => 'use npm ci', onEvent: () => {}, onToolResult: ({ outcome }) => seen.push(outcome.output), signal: new AbortController().signal });
+  assert.deepEqual(seen, ['The user said no, and wants this instead: use npm ci']);
 });
 
 test('a source lists all of it and each part, ready to install', async () => {

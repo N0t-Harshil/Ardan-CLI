@@ -10,6 +10,12 @@ const width = (): number => Math.max(20, out.columns || 80);
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text);
 const rule = (): string => lineColor('─'.repeat(width() - 1));
 
+function statusRow([left, right]: [string, string]): string {
+  const room = width() - 5 - left.length;
+  const shown = room > 10 ? clip(right, room) : '';
+  return `  ${accent(clip(left, width() - 4))}${' '.repeat(Math.max(1, width() - 3 - left.length - shown.length))}${dim(shown)}`;
+}
+
 /* ----------------------------------------------------------- keyboard */
 
 let releaseTimer: NodeJS.Timeout | undefined;
@@ -72,7 +78,7 @@ const NEWLINE_MARK = /⏎ ?/g;
 const SHORTCUTS = [
   ['/  commands', '@  attach a file or image', '!  run a shell command'],
   ['shift+tab  change mode', 'alt+v  paste a screenshot', '\\ then enter  new line'],
-  ['esc  clear / interrupt', '↑  earlier messages', 'ctrl+c twice  exit'],
+  ['esc  clear / interrupt', '↑ or ctrl+r  earlier messages', 'ctrl+c twice  exit'],
   ['type while it works: enter queues your next message'],
 ];
 
@@ -99,6 +105,7 @@ export function promptBox(options: PromptOptions): Promise<string | null> {
     let menuClosed = false;
     let exitHintUntil = 0;
     let hidden = false;
+    let picking = false;
     let done = false;
     let pasting: string | undefined;
 
@@ -133,10 +140,7 @@ export function promptBox(options: PromptOptions): Promise<string | null> {
     const statusLine = (): string => {
       if (note) return `  ${dim(note)}`;
       if (Date.now() < exitHintUntil) return `  ${dim('press Ctrl+C again to exit')}`;
-      const [left, right] = options.status();
-      const room = width() - 5 - left.length;
-      const shown = room > 10 ? clip(right, room) : '';
-      return `  ${accent(clip(left, width() - 4))}${' '.repeat(Math.max(1, width() - 3 - left.length - shown.length))}${dim(shown)}`;
+      return statusRow(options.status());
     };
 
     const menuLines = (): string[] => {
@@ -193,6 +197,7 @@ export function promptBox(options: PromptOptions): Promise<string | null> {
 
     rl._ttyWrite = (text, key = {}) => {
       if (done) return;
+      if (picking) return; // the list of earlier messages has the keyboard
       if (hidden) {
         // a scheduled task is using the screen; its own prompts read the keys
         if (key.name === 'escape' || (key.ctrl && key.name === 'c')) process.emit('SIGINT');
@@ -232,6 +237,22 @@ export function promptBox(options: PromptOptions): Promise<string | null> {
           if (done) return;
           note = file ? '' : 'no image on the clipboard';
           if (file) attachImage(file);
+          draw();
+        });
+        return;
+      }
+      if (key.ctrl && key.name === 'r') {
+        const earlier = [...new Set(options.history)];
+        if (!earlier.length) return;
+        box?.hide();
+        picking = true;
+        void selectOption(earlier, { title: 'Earlier messages', filter: true }).then((choice) => {
+          picking = false;
+          box?.show();
+          if (choice === null) return;
+          edit(undefined, { name: 'e', ctrl: true });
+          edit(undefined, { name: 'u', ctrl: true });
+          edit(earlier[choice], {});
           draw();
         });
         return;
@@ -330,8 +351,107 @@ export function promptBox(options: PromptOptions): Promise<string | null> {
 const typed = { draft: '', queued: [] as string[] };
 let turnKeys: { listen: () => void; ignore: () => void } | undefined;
 
+export interface LiveOptions {
+  status: () => [string, string];
+  /** Lines under the spinner: the checklist, running sub-agents. */
+  details: () => string[];
+  onShiftTab: () => void;
+}
+
+/**
+ * While Ardan works, the bottom of the screen keeps what it is doing and an
+ * input box. Everything printed meanwhile goes above it: each write erases the
+ * area, prints, and draws it again, in one go so that nothing flickers.
+ */
+let live: { activity: string; pause: () => void; resume: () => void; draw: () => void } | undefined;
+
+/** Text for the spinner; false when there is no live area to show it. */
+export function setActivity(text: string): boolean {
+  if (live) live.activity = text;
+  return Boolean(live);
+}
+export const isLive = (): boolean => Boolean(live);
+
+const FRAMES = ['·', '✢', '✶', '✻', '✶', '✢'];
+
+/** Cut to `max` screen columns; a row of the live area that wraps would break its redraw. */
+export function clipCells(text: string, max: number): string {
+  if (cells(text) <= max) return text;
+  let shown = '';
+  for (const char of text) {
+    if (cells(shown + char) > max - 1) break;
+    shown += char;
+  }
+  return `${shown}…`;
+}
+
+function startLive(options: LiveOptions): () => void {
+  const write = out.write.bind(out);
+  const startedAt = Date.now();
+  let tail = ''; // the unfinished line above the area
+  let recent = '\n\n'; // to tell whether that text ends in an empty line
+  let wrapped = false;
+  let paused = false;
+
+  const area = (): string => {
+    const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    const time = elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
+    const icon = FRAMES[Math.floor(Date.now() / 180) % FRAMES.length];
+    const activity = clipCells(live!.activity.replace(/\s+/g, ' '), Math.max(8, width() - 34));
+    const rows = [`${accent(`${icon} ${activity}…`)} ${dim(`(${time} · esc to interrupt)`)}`];
+    // leave most of a small window to the answer
+    const room = Math.max(0, Math.min(8, (out.rows || 24) - 14));
+    rows.push(...options.details().slice(0, room).map((text) => `  ${dim(clipCells(text, width() - 4))}`));
+    rows.push(...typed.queued.slice(-3).map((text) => `  ${dim(clipCells(`↳ next: ${text}`, width() - 4))}`));
+    let draft = [...typed.draft]; // the end of it, where typing goes on
+    while (cells(draft.join('')) > width() - 5) draft = draft.slice(1);
+    const hint = draft.length ? '' : dim(clipCells(' type your next message; enter queues it', width() - 5));
+    rows.push(rule(), `${accent('❯ ')}${draft.join('')}\x1b[7m \x1b[27m${hint}`, rule(), statusRow(options.status()));
+    if (!/\n[ \t]*\n$/.test(recent)) rows.unshift('');
+    const column = cells(tail) % width();
+    wrapped = Boolean(tail) && column === 0;
+    return `${tail ? '\r\n' : ''}${rows.join('\r\n')}\x1b[${rows.length - (tail ? 0 : 1)}A\x1b[${wrapped ? width() : column + 1}G`;
+  };
+  const draw = (): void => {
+    if (!paused) write(`\x1b[?2026h\x1b[?25l\x1b[J${area()}\x1b[?2026l`);
+  };
+  const hooked = (chunk: string | Uint8Array, ...rest: unknown[]): boolean => {
+    const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+    const plainText = stripVTControlCharacters(text);
+    const before = `\x1b[J${wrapped ? '\r\n' : ''}`;
+    recent = (recent + plainText).slice(-400);
+    tail = (tail + plainText).split('\n').at(-1)!;
+    return (write as (text: string, ...rest: unknown[]) => boolean)(`\x1b[?2026h${before}${text}${area()}\x1b[?2026l`, ...rest);
+  };
+  const showCursor = (): void => void write('\x1b[?25h');
+  const pause = (): void => {
+    if (paused) return;
+    paused = true;
+    out.write = write;
+    write(`\x1b[J${tail ? '\r\n' : ''}\x1b[?25h`);
+  };
+  const resume = (): void => {
+    paused = false;
+    tail = '';
+    recent = '';
+    wrapped = false;
+    out.write = hooked as typeof out.write;
+    draw();
+  };
+  live = { activity: 'Thinking', pause, resume, draw };
+  const timer = setInterval(draw, 180);
+  process.once('exit', showCursor);
+  resume();
+  return () => {
+    clearInterval(timer);
+    process.removeListener('exit', showCursor);
+    pause();
+    live = undefined;
+  };
+}
+
 /** Collect keys during a turn: Esc interrupts, Enter queues the next message. Returns a stop function. */
-export function listenDuringTurn(): () => void {
+export function listenDuringTurn(options: LiveOptions): () => void {
   if (!fullTerminal() || box) return () => undefined; // an open input box has the keyboard already
   const input = process.stdin;
   let pasting = false;
@@ -346,7 +466,9 @@ export function listenDuringTurn(): () => void {
       }
     } else if (key.name === 'backspace') typed.draft = [...typed.draft].slice(0, -1).join('');
     else if (key.ctrl && key.name === 'u') typed.draft = '';
+    else if (key.name === 'tab' && key.shift) options.onShiftTab();
     else if (text && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(text)) typed.draft += text;
+    if (!pasting) live?.draw();
   };
   turnKeys = {
     listen: () => {
@@ -358,7 +480,9 @@ export function listenDuringTurn(): () => void {
     ignore: () => void input.removeListener('keypress', onKey),
   };
   turnKeys.listen();
+  const stopLive = startLive(options);
   return () => {
+    stopLive();
     turnKeys?.ignore();
     turnKeys = undefined;
     releaseKeyboard();
@@ -369,20 +493,13 @@ export function listenDuringTurn(): () => void {
 /** Lend the keyboard to a question asked in the middle of a turn. */
 export async function withKeyboard<T>(ask: () => Promise<T>): Promise<T> {
   turnKeys?.ignore();
+  live?.pause();
   try {
     return await ask();
   } finally {
     turnKeys?.listen();
+    live?.resume();
   }
-}
-
-/** The dim text behind the spinner, including what is being typed. */
-export function turnHint(elapsed: string, taken: number): string {
-  if (!turnKeys) return `(${elapsed} · ctrl+c to interrupt)`;
-  const queued = typed.queued.length ? ` · ${typed.queued.length} queued` : '';
-  const hint = `(${elapsed} · esc to interrupt${queued})`;
-  const room = width() - taken - hint.length - 6;
-  return typed.draft && room > 5 ? `${hint}  ❯ ${typed.draft.slice(-room)}` : hint;
 }
 
 /** The next message queued while a turn ran. */
@@ -444,7 +561,7 @@ function pickOne(choices: string[], { shortcuts = '', filter = false, title, hin
       });
       if (!matches.length) rows.push(dim('    nothing matches'));
       if (filter && choices.length > room) rows.unshift(`  ${search ? accent(clip(search, width() - 6)) : dim('type to search')}`);
-      if (title) rows.unshift('', `  ${bold(accent(clip(title, width() - 4)))}`);
+      if (title) rows.unshift(`  ${bold(accent(clip(title, width() - 4)))}`);
       const count = matches.length > room ? `${selected + 1}/${matches.length} · ` : '';
       rows.push(dim(clip(`  ${count}↑↓ enter to choose · esc to ${title ? 'go back' : 'cancel'}`, width() - 1)));
       out.write(`${height ? `\x1b[${height}A` : ''}\r\x1b[J${rows.join('\n')}`);

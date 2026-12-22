@@ -2,14 +2,14 @@
 // A plugin is a folder with any of skills/, commands/, agents/, output-styles/,
 // hooks/hooks.json and .mcp.json, or a single skill (SKILL.md at its root). It is copied to
 // <config dir>/plugins/<name>, where loader.ts picks it up. Installing
-// copies files. Hooks and MCP servers do run by themselves later, so the
-// question before installing lists every one of them.
+// copies files. Its hooks and MCP servers are listed first, and stay off until
+// the user agrees to run them.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { configDir } from '../session.ts';
-import { describeExtras, pluginExtras, type Extras } from '../project.ts';
+import { describeExtras, pluginExtras, type Bundle } from '../project.ts';
 import { listMarkdown, parseFrontmatter } from './loader.ts';
 
 const RECORD = '.ardan-plugin.json';
@@ -17,8 +17,6 @@ const RECORD = '.ardan-plugin.json';
 interface PluginRecord {
   source: string;
   commit?: string;
-  /** The user agreed to its hooks and MCP servers, shown before installing. */
-  runs?: boolean;
 }
 
 const pluginsRoot = (): string => path.join(configDir(), 'plugins');
@@ -171,12 +169,11 @@ export async function installPlugin(source: string, confirm: Confirm): Promise<s
     const name = pluginName(dir, fallback);
     const target = path.join(pluginsRoot(), name);
     const runs = describeExtras(pluginExtras(dir));
-    record.runs = runs.length > 0;
     const summary = [
       `${fs.existsSync(target) ? 'Replace' : 'Install'} '${name}' from ${record.source}${record.commit ? ` @ ${record.commit}` : ''}`,
       ...contents.map((line) => `  ${line}`),
-      ...(runs.length ? ['  It runs these programs on this computer by itself:', ...runs.map((line) => `    ${line}`)] : []),
-      `  ${runs.length ? 'Programs run without asking again.' : 'These are instructions for the model.'} Only install from people you trust.`,
+      ...(runs.length ? ['  It wants to run these programs on this computer:', ...runs.map((line) => `    ${line}`)] : []),
+      `  ${runs.length ? 'Installing does not run them: Ardan asks about that separately.' : 'These are instructions for the model.'} Only install from people you trust.`,
     ].join('\n');
     if (!(await confirm(summary))) return 'cancelled, nothing was installed';
 
@@ -201,20 +198,17 @@ export async function installPlugin(source: string, confirm: Confirm): Promise<s
   }
 }
 
-/** Hooks and MCP servers of the installed plugins whose list the user agreed to. */
-export function installedExtras(): Pick<Extras, 'hooks' | 'mcpServers'> {
-  const all: Pick<Extras, 'hooks' | 'mcpServers'> = { hooks: {}, mcpServers: {} };
-  for (const name of installedPlugins()) {
-    if (!readRecord(name)?.runs) continue; // installed before Ardan ran these, or copied by hand
+/** What each installed plugin would run. */
+export function pluginBundles(): Bundle[] {
+  return installedPlugins().flatMap((name) => {
+    const id = path.join(pluginsRoot(), name);
     try {
-      const { hooks, mcpServers } = pluginExtras(path.join(pluginsRoot(), name));
-      for (const [event, entries] of Object.entries(hooks)) (all.hooks[event] ||= []).push(...entries);
-      Object.assign(all.mcpServers, mcpServers);
+      return [{ id, label: `plugin ${name}`, whole: true, permissionRules: {}, ...pluginExtras(id) }];
     } catch (error) {
       console.error(`  ⚑ plugin ${name}: ${(error as Error).message}`);
+      return [];
     }
-  }
-  return all;
+  });
 }
 
 export const installedPlugins = (): string[] => subdirs(pluginsRoot()).filter((name) => !name.startsWith('.'));

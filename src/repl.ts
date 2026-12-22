@@ -9,6 +9,8 @@ import {
   accent,
   fullTerminal,
   askPermission,
+  setTheme,
+  shortPaths,
   bold,
   color,
   cyan,
@@ -49,8 +51,8 @@ import {
   type CustomCommand,
   type SkillDef,
 } from './plugins/loader.ts';
-import { installedExtras, pluginCommand } from './plugins/install.ts';
-import { isTrusted, memoryFile, projectExtras, projectRequests, readMemory, trustProject, userMemoryFile, type Extras } from './project.ts';
+import { pluginBundles, pluginCommand } from './plugins/install.ts';
+import { fingerprint, isTrusted, memoryFile, projectBundle, readMemory, requestsOf, setTrust, userMemoryFile, withoutSecrets, type Bundle, type Extras } from './project.ts';
 import { checkDue, cronTools, readSchedule, scheduleLabel } from './plugins/scheduler.ts';
 import { monitorNewData, pendingBgNotifications } from './tools/background.ts';
 import { restoreFileHistory, restoreFileHistoryAt, type FileCheckpoint } from './tools/files.ts';
@@ -60,8 +62,10 @@ import {
   hookMatches,
   hooksFor,
   runHook,
+  type HookEntry,
   type HookEvent,
   type HookPayload,
+  type HookResult,
 } from './plugins/hooks.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { execSync, spawn } from 'node:child_process';
@@ -86,6 +90,7 @@ const COMMAND_HINTS: Record<string, string> = {
   '/model': 'pick another model',
   '/provider': 'pick another AI provider or add a key',
   '/plan': 'research only until you approve a plan',
+  '/btw': 'ask something on the side; it stays out of the conversation',
   '/check': 'run your tests after every edit',
   '/diff': 'what changed in this project',
   '/rewind': 'go back to an earlier message',
@@ -112,9 +117,11 @@ const COMMAND_HINTS: Record<string, string> = {
   '/export': 'save the conversation as markdown',
   '/rename': 'name this session',
   '/effort': 'how hard the model thinks',
+  '/theme': 'colours for a dark or light terminal',
   '/output-style': 'choose how answers are written',
   '/schedule': 'plan prompts for later',
   '/tools': 'active tools',
+  '/trust': 'what this project and your plugins may run by themselves',
   '/hooks': 'run your own commands at certain moments',
   '/mcp': 'connect tools: browser, docs, Linear, Notion...',
   '/status': 'provider, folder, session and mode',
@@ -211,36 +218,56 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   let activeWorkdir = workdir;
 
   /* ---------------------------------- from the project and from plugins */
-  const loadExtras = (): Extras => {
-    const { hooks, mcpServers } = installedExtras();
-    const project = projectExtras(workdir);
-    const trusted = isTrusted(workdir, project);
-    for (const [event, entries] of Object.entries(trusted ? project.hooks : {})) hooks[event] = [...(hooks[event] || []), ...entries];
-    return {
-      hooks,
-      mcpServers: { ...mcpServers, ...(trusted ? project.mcpServers : {}) },
-      // forbidding something needs no trust
-      permissionRules: { allow: trusted ? project.permissionRules.allow : [], deny: project.permissionRules.deny },
-    };
+  // Nothing they bring runs before the user agrees, and a yes covers exactly
+  // the commands and scripts that were there at that moment.
+  let bundles: Bundle[] = [];
+  const sessionTrust = new Map<string, string>(); // folder -> fingerprint, or 'no'
+  const isAgreed = (bundle: Bundle): boolean => sessionTrust.get(bundle.id) !== 'no' && (sessionTrust.get(bundle.id) === fingerprint(bundle) || isTrusted(bundle));
+  const askTrust = async (bundle: Bundle): Promise<void> => {
+    console.log(yellow(`\n  ⚑ ${bundle.label} brings its own settings:`));
+    for (const request of requestsOf(bundle)) console.log(`      ${request}`);
+    const answer = await selectOption(['No, leave it off', 'Yes, for this session', 'Yes, until any of it changes'], {
+      title: 'Let it? Your API keys are kept from these programs, but they can read and change your files.',
+    });
+    sessionTrust.set(bundle.id, answer === 1 ? fingerprint(bundle) : 'no');
+    if (answer === 2) sessionTrust.delete(bundle.id);
+    setTrust(bundle, answer === 2);
+  };
+  const loadExtras = async (): Promise<Extras> => {
+    bundles = [projectBundle(workdir), ...pluginBundles()].filter((bundle) => requestsOf(bundle).length || bundle.permissionRules.deny?.length);
+    const all: Extras = { hooks: {}, mcpServers: {}, permissionRules: { allow: [], deny: [] } };
+    for (const bundle of bundles) {
+      all.permissionRules.deny!.push(...(bundle.permissionRules.deny || [])); // forbidding something needs no trust
+      if (!requestsOf(bundle).length) continue;
+      if (!isAgreed(bundle) && !sessionTrust.has(bundle.id)) {
+        if (fullTerminal() && !options.oneShot) await askTrust(bundle);
+        else console.log(yellow(`  ⚑ ${bundle.label} wants to run programs or skip questions; left off. Start ardan here without a task to decide.`));
+      }
+      if (!isAgreed(bundle)) continue;
+      for (const [event, entries] of Object.entries(bundle.hooks)) (all.hooks[event] ||= []).push(...entries);
+      Object.assign(all.mcpServers, bundle.mcpServers);
+      all.permissionRules.allow!.push(...(bundle.permissionRules.allow || []));
+    }
+    return all;
   };
   let extras: Extras;
   try {
-    const project = projectExtras(workdir);
-    const requests = projectRequests(project);
-    if (requests.length && !isTrusted(workdir, project)) {
-      console.log(yellow('  ⚑ this project brings its own settings:'));
-      for (const request of requests) console.log(`      ${request}`);
-      if (fullTerminal() && !options.oneShot) {
-        const answer = await selectOption(['No, leave them off', 'Yes, I trust this project'], { title: 'Use them? They run programs or skip questions. Say yes only if you trust who wrote this project.' });
-        if (answer === 1) trustProject(workdir, project);
-      } else console.log(dim('    left off; start ardan here once without a task to decide'));
-    }
-    extras = loadExtras();
+    extras = await loadExtras();
   } catch (error) {
     console.error(red(`✖ ${(error as Error).message}`));
     process.exitCode = 1;
     return;
   }
+  /** Runs a hook, unless its scripts were changed since the user agreed to them. */
+  const callHook = async (entry: HookEntry, payload: HookPayload): Promise<HookResult> => {
+    const bundle = entry.from && bundles.find(({ id }) => id === entry.from);
+    if (bundle && !isAgreed(bundle)) {
+      if (sessionTrust.get(bundle.id) !== 'no') console.log(yellow(`  ⚑ hooks of ${bundle.label} are off: its files changed since you agreed. /trust to look again`));
+      sessionTrust.set(bundle.id, 'no');
+      return { blocked: false, output: '' };
+    }
+    return await runHook(entry, payload, activeWorkdir);
+  };
   const activeHooks = (): Pick<Settings, 'hooks'> => {
     const hooks: NonNullable<Settings['hooks']> = { ...settings.hooks };
     for (const [event, entries] of Object.entries(extras.hooks)) hooks[event] = [...(hooks[event] || []), ...entries];
@@ -268,7 +295,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   const mcpToolsOf = new WeakMap<McpServer, ToolDef[]>();
   const connectMcp = async (name: string, config: McpServerConfig): Promise<McpServer | undefined> => {
     disconnectMcp(name);
-    const server = new McpServer(name, config);
+    const server = new McpServer(name, config, settings.mcpServers?.[name] ? process.env : withoutSecrets(process.env));
     try {
       const serverTools = mcpToolDefs(server, await server.connect());
       mcpToolsOf.set(server, serverTools);
@@ -297,7 +324,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   };
   const reloadPlugins = async (): Promise<void> => {
     const before = allServers();
-    extras = loadExtras();
+    extras = await loadExtras();
     const now = allServers();
     for (const name of Object.keys(before)) if (!now[name]) disconnectMcp(name);
     for (const [name, config] of Object.entries(now)) if (!before[name]) await connectMcp(name, config);
@@ -394,7 +421,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
         if (event.type === 'error') failure = event.text || 'failed';
         if (event.type !== 'tool_call') return;
         subAgents.delete(me); // the latest one is shown
-        subAgents.set(me, `${label || agent || 'sub-agent'}: ${event.call}`);
+        subAgents.set(me, `${label || agent || 'sub-agent'}: ${shortPaths(event.call || '')}`);
         showSubAgents();
       },
       onToolResult: ({ call, outcome }) => void firePostHooks(call.name, call.args, outcome),
@@ -504,11 +531,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
 
   /* ------------------------------------------------------ SessionStart */
   for (const entry of hooksFor(activeHooks(), 'SessionStart')) {
-    const result = await runHook(
-      entry,
-      { event: 'SessionStart', session: store.id, cwd: activeWorkdir },
-      activeWorkdir,
-    );
+    const result = await callHook(entry, { event: 'SessionStart', session: store.id, cwd: activeWorkdir });
     if (result.systemMessage) console.log(dim(`  ⚑ ${result.systemMessage}`));
     if (result.context) sessionNotes += `\n${result.context}`;
   }
@@ -576,19 +599,21 @@ Your last message is the report, and all that the main agent sees: answer the jo
   };
 
   /* ------------------------------------------------------- permissions */
+  const saveRule = (kind: 'allow' | 'deny' | 'remove', rule: string): void => {
+    const without = (list: string[] = []): string[] => list.filter((entry) => entry !== rule);
+    settings.permissionRules = { allow: without(settings.permissionRules?.allow), deny: without(settings.permissionRules?.deny) };
+    if (kind !== 'remove') settings.permissionRules[kind]!.push(rule);
+    updateSettings({ permissionRules: settings.permissionRules });
+  };
   /** Change shown under the result of an edit nobody was asked about. */
   let quietDiff: { tool: string; lines: string[] } | undefined;
   const permissionGate = async (
     tool: ToolDef,
     args: Record<string, unknown>,
-  ): Promise<boolean> => {
+  ): Promise<boolean | string> => {
     for (const entry of hooksFor(activeHooks(), 'PreToolUse')) {
       if (!hookMatches(entry, tool.name)) continue;
-      const result = await runHook(
-        entry,
-        { event: 'PreToolUse', tool: tool.name, args, session: store.id, cwd: activeWorkdir },
-        activeWorkdir,
-      );
+      const result = await callHook(entry, { event: 'PreToolUse', tool: tool.name, args, session: store.id, cwd: activeWorkdir });
       if (result.blocked) {
         console.log(
           red(`  ✖ ${tool.name} blocked by PreToolUse hook`),
@@ -619,8 +644,13 @@ Your last message is the report, and all that the main agent sees: answer the jo
       if (turnSignal?.aborted) return false;
       if (grants.has(category)) return true; // granted while this one waited
       quietDiff = undefined; // the question shows it
-      const answer: PermissionAnswer = await askPermission(tool.name, tool.renderCall(args), previewCall(tool, args, activeWorkdir), category);
+      const command = tool.name === 'Bash' && typeof args.command === 'string' ? args.command.trim() : '';
+      // a rule with * in it would allow more than this command
+      const canRemember = Boolean(command) && command.length <= 200 && !/[*\r\n]/.test(command);
+      const answer: PermissionAnswer = await askPermission(tool.name, tool.renderCall(args), previewCall(tool, args, activeWorkdir), category, canRemember);
       if (answer === 'always') grants.add(category);
+      if (answer === 'rule') saveRule('allow', `Bash(${command})`);
+      if (answer === 'tell') return (await readUserLine(accent('  What should it do instead? ❯ '))).trim() || false;
       return answer !== 'deny';
     });
   };
@@ -720,11 +750,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
   ): Promise<void> => {
     for (const entry of hooksFor(activeHooks(), 'PostToolUse')) {
       if (!hookMatches(entry, tool)) continue;
-      const result = await runHook(
-        entry,
-        { event: 'PostToolUse', tool, args, session: store.id, cwd: activeWorkdir },
-        activeWorkdir,
-      );
+      const result = await callHook(entry, { event: 'PostToolUse', tool, args, session: store.id, cwd: activeWorkdir });
       if (result.systemMessage) console.log(dim(`  ⚑ ${result.systemMessage}`));
       void outcome;
     }
@@ -770,7 +796,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
   const fireHooks = async (event: HookEvent, fields: Partial<HookPayload> = {}): Promise<string | undefined> => {
     let reason: string | undefined;
     for (const entry of hooksFor(activeHooks(), event)) {
-      const result = await runHook(entry, { event, session: store.id, cwd: activeWorkdir, ...fields }, activeWorkdir);
+      const result = await callHook(entry, { event, session: store.id, cwd: activeWorkdir, ...fields });
       if (result.systemMessage) console.log(dim(`  ⚑ ${result.systemMessage}`));
       if (result.blocked) reason ??= describeHookBlock(result);
     }
@@ -793,6 +819,24 @@ Your last message is the report, and all that the main agent sees: answer the jo
     statusText = stripVTControlCharacters(output.split('\n')[0]).slice(0, 100);
     await aroundPrompt(() => undefined); // draws an open input box again
   };
+
+  const status = (): [string, string] => {
+    const mode = planMode ? '◇ plan mode, read-only'
+      : autoYes ? '⏵⏵ everything allowed (--yes)'
+      : settings.permissions === 'bypass' ? '⏵⏵ everything allowed'
+      : settings.permissions === 'acceptEdits' ? '⏵⏵ file changes allowed'
+      : '● asks before changes';
+    const limit = settings.contextTokens || (providerName === 'ollama' ? NUM_CTX : 128_000);
+    const k = (tokens: number) => `${(tokens / 1000).toFixed(tokens < 10_000 ? 1 : 0)}k`;
+    const used = contextUsed ? ` · ${k(contextUsed)}/${k(limit)} (${Math.round((contextUsed / limit) * 100)}%)` : '';
+    return [`${mode} · shift+tab · ? for help`, statusText || `${providerName} · ${activeProvider.current.model}${used}`];
+  };
+  /** While it works `?` is text for the next message, so only the mode is shown. */
+  const liveStatus = (): [string, string] => [status()[0].split(' · ')[0], status()[1]];
+
+  /** Under the spinner while it works. */
+  let checklist: string[] = [];
+  const details = (): string[] => [...(subAgents.size > 1 ? subAgents.values() : []), ...checklist];
 
   /** One turn, then the check command; failures go back to the model to fix. */
   const executeChecked = async (input: string, prefix?: string): Promise<boolean> => {
@@ -837,11 +881,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
       prefix,
     ];
     for (const entry of hooksFor(activeHooks(), 'UserPromptSubmit')) {
-      const hookResult = await runHook(
-        entry,
-        { event: 'UserPromptSubmit', prompt: input, session: store.id, cwd: activeWorkdir },
-        activeWorkdir,
-      );
+      const hookResult = await callHook(entry, { event: 'UserPromptSubmit', prompt: input, session: store.id, cwd: activeWorkdir });
       if (hookResult.blocked) {
         console.log(red(`  ✖ submit blocked by hook — ${describeHookBlock(hookResult).slice(0, 140)}`));
         return false;
@@ -865,7 +905,14 @@ Your last message is the report, and all that the main agent sees: answer the jo
     sharedState.set('turnIndex', store.userTurns());
     turnRunning = true;
     const startedAt = Date.now();
-    const stopListening = options.oneShot ? () => undefined : listenDuringTurn();
+    checklist = [];
+    const stopListening = options.oneShot ? () => undefined : listenDuringTurn({
+      status: liveStatus,
+      details,
+      onShiftTab: () => { // plan mode would change the tools of the running turn
+        if (!planMode && !autoYes) settings.permissions = settings.permissions === 'ask' ? 'acceptEdits' : 'ask';
+      },
+    });
     const controller = new AbortController();
     const onSigint = () => controller.abort();
     process.once('SIGINT', onSigint);
@@ -886,6 +933,12 @@ Your last message is the report, and all that the main agent sees: answer the jo
         onEvent: (event) => {
           options.onEvent?.(event);
           if (event.type === 'error') failure = event.text || '';
+          if (event.type === 'tool_result' && event.tool === 'TodoWrite') {
+            const todos = readTodos(activeWorkdir);
+            const open = todos.findIndex((item) => item.status !== 'completed');
+            // finished items scroll out of the short list first
+            checklist = open < 0 ? [] : todos.slice(Math.max(0, open - 2)).map(todoLine);
+          }
           if (event.type === 'tool_call') quietDiff = undefined;
           emit(event.type === 'tool_result' && event.ok && event.tool === quietDiff?.tool ? { ...event, diff: quietDiff?.lines } : event);
         },
@@ -942,11 +995,19 @@ Your last message is the report, and all that the main agent sees: answer the jo
       file: path.resolve(activeWorkdir, quoted || bare.replace(/^[/\\]/, '')),
     }));
 
+  /** @name of a sub-agent, unless a file is called that. */
+  const agentFor = (raw: string, file: string): AgentDef | undefined => (fs.existsSync(file) ? undefined : plugins.agents.find((agent) => agent.name === raw.toLowerCase()));
+
   const expandMentions = (text: string): string | undefined => {
     const mentions = findMentions(text);
     if (!mentions.length) return undefined;
     const blocks: string[] = [];
     for (const { raw, file } of mentions) {
+      const agent = agentFor(raw, file);
+      if (agent) {
+        blocks.push(`[The user wants the sub-agent "${agent.name}" for this: use the Task tool with it, then report what it found]`);
+        continue;
+      }
       try {
         const stat = fs.statSync(file);
         if (imageType(file)) {
@@ -1005,7 +1066,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
   const exitRepl = async (code = 0): Promise<never> => {
     clearInterval(poller);
     for (const entry of hooksFor(activeHooks(), 'SessionEnd')) {
-      await runHook(entry, { event: 'SessionEnd', session: store.id, cwd: activeWorkdir }, activeWorkdir);
+      await callHook(entry, { event: 'SessionEnd', session: store.id, cwd: activeWorkdir });
     }
     const probe = { workdir: activeWorkdir, sessionId: store.id, signal: new AbortController().signal, state: sharedState };
     for (const task of bgRegistry(probe).values()) {
@@ -1205,7 +1266,7 @@ Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and
       return;
     }
     if (action === 'remove') {
-      if (!settings.mcpServers?.[name]) throw new Error(`${name} comes with ${installedExtras().mcpServers[name] ? 'a plugin: remove the plugin' : 'this project (.mcp.json)'}`);
+      if (!settings.mcpServers?.[name]) throw new Error(`${name} comes with ${bundles.find((bundle) => bundle.mcpServers[name])?.label || 'something else'}`);
       disconnectMcp(name);
       const { [name]: _removed, ...others } = settings.mcpServers;
       save(others);
@@ -1313,10 +1374,7 @@ Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and
         }
         const [kind, rule] = [rest[0], rest.slice(1).join(' ')];
         if (['allow', 'deny', 'remove'].includes(kind) && rule) {
-          const without = (list: string[] = []): string[] => list.filter((entry) => entry !== rule);
-          settings.permissionRules = { allow: without(settings.permissionRules?.allow), deny: without(settings.permissionRules?.deny) };
-          if (kind !== 'remove') settings.permissionRules[kind as 'allow' | 'deny']!.push(rule);
-          updateSettings({ permissionRules: settings.permissionRules });
+          saveRule(kind as 'allow' | 'deny' | 'remove', rule);
           console.log(green(`  ● ${kind === 'allow' ? 'always allowed' : kind === 'deny' ? 'never allowed' : 'removed'}: ${rule}`));
           return;
         }
@@ -1469,6 +1527,68 @@ Include only what an agent could not see at a glance: the exact commands to buil
           console.log(`  ${bold('skills:')}`);
           for (const skill of plugins.skills) console.log(`    ${skill.name} ${dim(skill.description)}`);
         }
+        return;
+      }
+      case '/btw': {
+        if (!arg) {
+          console.log(dim('  usage: /btw <question>: answered from this conversation, and forgotten again'));
+          return;
+        }
+        const controller = new AbortController();
+        const onSigint = () => controller.abort();
+        process.once('SIGINT', onSigint);
+        const stopListening = fullTerminal() ? listenDuringTurn({ status: liveStatus, details: () => [], onShiftTab: () => undefined }) : () => undefined;
+        try {
+          renderer.startTurn();
+          await runAgentLoop({
+            provider: activeProvider.current,
+            tools, // some providers reject a history with tool calls when none are listed
+            history: [...history],
+            input: `[side question: answer it briefly from what you already know, without tools. It is not part of the work.]\n${arg}`,
+            workdir: activeWorkdir,
+            maxTurns: 1,
+            permissionGate: async () => false,
+            onEvent: emit,
+            onUsage: recordUsage,
+            signal: controller.signal,
+            state: sharedState,
+          });
+          renderer.finishTurn();
+        } finally {
+          stopListening();
+          process.removeListener('SIGINT', onSigint);
+        }
+        return;
+      }
+      case '/theme': {
+        const names = ['dark', 'light'] as const;
+        const choice = arg || !fullTerminal() ? names.indexOf(arg as 'dark') : await selectOption(['Dark terminal', 'Light terminal'], { title: 'Colours' });
+        if (choice === null) return;
+        if (choice < 0) {
+          console.log(`  ${settings.theme || 'dark'} ${dim('(change with /theme dark|light)')}`);
+          return;
+        }
+        settings.theme = names[choice];
+        setTheme(settings.theme);
+        updateSettings({ theme: settings.theme });
+        console.log(green(`  ● colours for a ${settings.theme} terminal`));
+        return;
+      }
+      case '/trust': {
+        const asking = bundles.filter((bundle) => requestsOf(bundle).length);
+        if (!asking.length) {
+          console.log(dim('  nothing here or in your plugins wants to run programs by itself'));
+          return;
+        }
+        const states = asking.map((bundle) => (!isAgreed(bundle) ? 'off' : isTrusted(bundle) ? 'allowed until it changes' : 'allowed for this session'));
+        if (!fullTerminal()) {
+          asking.forEach((bundle, index) => console.log(`  ${bundle.label}: ${states[index]}`));
+          return;
+        }
+        const choice = await selectOption(asking.map(({ label }) => label), { title: 'What may run programs by itself', hints: states });
+        if (choice === null) return;
+        await askTrust(asking[choice]);
+        await reloadPlugins();
         return;
       }
       case '/hooks': {
@@ -1822,7 +1942,7 @@ Include only what an agent could not see at a glance: the exact commands to buil
         // custom commands, then user-invocable skills
         const custom = plugins.commands.find((entry) => entry.name === command.slice(1));
         if (custom) {
-          const allow = (cmd: string) => permissionGate(bashTool(), { command: cmd });
+          const allow = async (cmd: string) => (await permissionGate(bashTool(), { command: cmd })) === true;
           await runTurn(await renderCommand(custom.prompt, arg, activeWorkdir, allow));
           return;
         }
@@ -1949,18 +2069,9 @@ Include only what an agent could not see at a glance: the exact commands to buil
       return all.filter((item) => item.value.startsWith(line.toLowerCase()));
     }
     const mention = /(?:^|\s)@(\S*)$/.exec(line);
-    return mention ? fileMentions(mention[1], activeWorkdir).map((value) => ({ value })) : [];
-  };
-  const status = (): [string, string] => {
-    const mode = planMode ? '◇ plan mode, read-only'
-      : autoYes ? '⏵⏵ everything allowed (--yes)'
-      : settings.permissions === 'bypass' ? '⏵⏵ everything allowed'
-      : settings.permissions === 'acceptEdits' ? '⏵⏵ file changes allowed'
-      : '● asks before changes';
-    const limit = settings.contextTokens || (providerName === 'ollama' ? NUM_CTX : 128_000);
-    const k = (tokens: number) => `${(tokens / 1000).toFixed(tokens < 10_000 ? 1 : 0)}k`;
-    const used = contextUsed ? ` · ${k(contextUsed)}/${k(limit)} (${Math.round((contextUsed / limit) * 100)}%)` : '';
-    return [`${mode} · shift+tab · ? for help`, statusText || `${providerName} · ${activeProvider.current.model}${used}`];
+    if (!mention) return [];
+    const helpers = plugins.agents.filter((agent) => agent.name.startsWith(mention[1].toLowerCase()));
+    return [...helpers.map((agent) => ({ value: `@${agent.name}`, hint: `sub-agent: ${agent.description}` })), ...fileMentions(mention[1], activeWorkdir).map((value) => ({ value }))];
   };
   /** asks -> file changes allowed -> plan -> asks; for this session only. */
   const cycleMode = (): void => {

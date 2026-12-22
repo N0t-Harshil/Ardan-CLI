@@ -22,7 +22,7 @@ export function readTodos(workdir: string): TodoItem[] {
   }
 }
 
-export const todoLine = (item: TodoItem): string => `${item.status === 'completed' ? '☒' : item.status === 'in_progress' ? '◐' : '☐'} ${item.content}`;
+export const todoLine = (item: TodoItem): string => `${item.status === 'completed' ? '✔' : item.status === 'in_progress' ? '▸' : '·'} ${item.content}`;
 
 export function todoTool(): ToolDef {
   return {
@@ -63,7 +63,7 @@ export function todoTool(): ToolDef {
       return `TodoWrite(${todos.filter((item) => item?.status === 'completed').length} of ${todos.length} done)`;
     },
     renderResult(outcome) {
-      return { ok: outcome.ok, text: outcome.output.replaceAll('\n', '\n     ') };
+      return { ok: outcome.ok, text: outcome.output };
     },
   };
 }

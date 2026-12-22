@@ -141,8 +141,8 @@ test('full-screen UI: keys typed before a permission question is readable do not
 
 test('full-screen UI: a message typed during a turn is sent after it; Esc interrupts', async () => {
   const run = await cli({
-    replies: [{ tool: ['Sleep', { seconds: 1 }] }, { text: 'first done' }, { text: 'second done' }, { tool: ['Sleep', { seconds: 60 }] }],
-    screen: [['shift+tab', 'go\r'], ['Sleep(1)', 'and this\r'], ['second done', ''], ['shift+tab', 'long one\r'], ['Sleep(60)', '\x1b'], ['interrupted', ''], ['shift+tab', '/exit\r']],
+    replies: [{ tool: ['Sleep', { seconds: 1 }] }, { text: 'first done' }, { text: 'second-done' }, { tool: ['Sleep', { seconds: 60 }] }],
+    screen: [['shift+tab', 'go\r'], ['Sleep(1)', 'and this\r'], ['second-done', ''], ['shift+tab', 'long one\r'], ['Sleep(60)', '\x1b'], ['interrupted', ''], ['shift+tab', '/exit\r']],
   });
   assert.equal(run.code, 0, run.output);
   assert.equal(run.requests[2].messages.at(-1).content, 'and this');

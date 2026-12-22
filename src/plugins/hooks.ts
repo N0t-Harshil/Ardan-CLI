@@ -14,6 +14,7 @@
 // denial reason); JSON stdout { "decision": "approve"|"block", "systemMessage":
 // "..." } is honored when present.
 import { spawn } from 'node:child_process';
+import { withoutSecrets } from '../project.ts';
 import { defaultShell, modelShell } from '../tools/bash.ts';
 import type { Settings } from '../types.ts';
 
@@ -36,6 +37,8 @@ export interface HookEntry {
   timeout?: number;
   /** Folder of the plugin it came with. Those follow the published plugin rules: only exit code 2 blocks. */
   plugin?: string;
+  /** Folder of the project or plugin that brought it; unset for the user's own. */
+  from?: string;
 }
 
 export interface HookPayload {
@@ -97,7 +100,7 @@ export async function runHook(
       child = spawn(shell, args, {
         cwd: workdir,
         env: {
-          ...process.env,
+          ...(entry.from ? withoutSecrets(process.env) : process.env),
           ARDAN_HOOK_EVENT: payload.event,
           ARDAN_HOOK_TOOL: payload.tool || '',
           ...(root ? { CLAUDE_PLUGIN_ROOT: root, CLAUDE_PROJECT_DIR: workdir } : {}),

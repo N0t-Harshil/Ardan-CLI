@@ -27,7 +27,11 @@ export class McpServer {
   private session: Record<string, string> = {};
   private lastError = '';
 
-  constructor(serverName: string, config: McpServerConfig) {
+  /** What a local server inherits; servers from a project or plugin get no secrets. */
+  private readonly inherited: NodeJS.ProcessEnv;
+
+  constructor(serverName: string, config: McpServerConfig, inherited: NodeJS.ProcessEnv = process.env) {
+    this.inherited = inherited;
     this.serverName = serverName;
     this.config = config;
   }
@@ -45,6 +49,11 @@ export class McpServer {
       cursor = page.result?.nextCursor;
     } while (cursor && tools.length < 1000);
     return tools;
+  }
+
+  /** `${NAME}` stands for a variable of the user's environment. */
+  private fromEnv(value: string): string {
+    return value.replace(/\$\{(\w+)\}/g, (_, name) => process.env[name] || '');
   }
 
   private failure(fallback: string): ProviderError {
@@ -76,7 +85,7 @@ export class McpServer {
     // without a shell; quote each part so paths with spaces survive.
     const options = {
       stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...env },
+      env: { ...this.inherited, ...Object.fromEntries(Object.entries(env || {}).map(([name, value]) => [name, this.fromEnv(value)])) },
       windowsHide: true,
     };
     const quote = (part: string) => (/[\s"]/.test(part) ? `"${part.replace(/"/g, '\\"')}"` : part);
@@ -176,7 +185,7 @@ export class McpServer {
   private async post(message: object, timeoutMs: number, method = 'POST'): Promise<Response> {
     const { session } = this; // stop() clears it while this is under way
     const custom = Object.entries(this.config.headers || {}).map(([name, value]) => [
-      name, value.replace(/\$\{(\w+)\}/g, (_, variable) => process.env[variable] || ''),
+      name, this.fromEnv(value),
     ]);
     const url = this.config.url!;
     const send = (token?: string): Promise<Response> => fetch(url, {

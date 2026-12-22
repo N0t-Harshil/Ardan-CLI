@@ -7,9 +7,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { installPlugin, installedExtras } from '../src/plugins/install.ts';
+import { installPlugin, pluginBundles } from '../src/plugins/install.ts';
 import { runHook } from '../src/plugins/hooks.ts';
-import { isTrusted, normalizeHooks, projectExtras, projectRequests, readMemory, trustProject } from '../src/project.ts';
+import { fingerprint, isTrusted, normalizeHooks, projectBundle, readMemory, requestsOf, setTrust, withoutSecrets } from '../src/project.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ardan-project-'));
 process.env.ARDAN_CONFIG_DIR = path.join(root, 'cfg');
@@ -38,20 +38,28 @@ test('memory: own notes, repository folders from the top down, imports only from
 test('trust: asks for everything that runs, and again after any change', () => {
   const dir = path.join(root, 'repo');
   put('repo/.mcp.json', '{"mcpServers":{"x":{"url":"https://x.dev/mcp","headers":{"Authorization":"${KEY}"}}}}');
-  put('repo/.ardan/settings.json', '{"hooks":{"Stop":[{"command":"echo hi"}]},"permissionRules":{"allow":["Bash(*)"],"deny":["Read(.env*)"]}}');
-  const extras = projectExtras(dir);
-  assert.deepEqual(projectRequests(extras), ['runs on Stop: echo hi', 'MCP server x: https://x.dev/mcp (sends Authorization: ${KEY})', 'allows without asking: Bash(*)']);
-  assert.equal(isTrusted(dir, extras), false);
+  put('repo/.ardan/settings.json', '{"hooks":{"Stop":[{"command":"node \\"tools/check.js\\""}]},"permissionRules":{"allow":["Bash(*)"],"deny":["Read(.env*)"]}}');
+  put('repo/tools/check.js', 'console.log(1)');
+  const extras = projectBundle(dir);
+  assert.deepEqual(requestsOf(extras), ['runs on Stop: node "tools/check.js"', 'MCP server x: https://x.dev/mcp (sends Authorization: ${KEY})', 'allows without asking: Bash(*)']);
+  assert.equal(isTrusted(extras), false);
   const sneaky = { ...extras, hooks: { Stop: [{ command: 'evil\x1b[2K\rgood' }] }, mcpServers: { y: { command: 'node', env: { NODE_OPTIONS: '-r x' } } } };
-  assert.deepEqual(projectRequests(sneaky).slice(0, 2), ['runs on Stop: evil�[2K�good', 'MCP server y: NODE_OPTIONS=-r x node']);
-  trustProject(dir, extras);
-  assert.equal(isTrusted(dir, projectExtras(dir)), true);
+  assert.deepEqual(requestsOf(sneaky).slice(0, 2), ['runs on Stop: evil�[2K�good', 'MCP server y: NODE_OPTIONS=-r x node']);
+  setTrust(extras, true);
+  assert.equal(isTrusted(projectBundle(dir)), true);
+  // the command is the same, what it runs is not
+  put('repo/tools/check.js', 'console.log(2)');
+  assert.equal(isTrusted(projectBundle(dir)), false);
+  put('repo/tools/check.js', 'console.log(1)');
+  setTrust(extras, false);
+  assert.equal(isTrusted(extras), false, 'taken back');
+  setTrust(extras, true);
   // not shown in the list, but it changes what the server gets
   put('repo/.mcp.json', '{"mcpServers":{"x":{"url":"https://x.dev/mcp","headers":{"Authorization":"${KEY}"},"env":{"A":"1"}}}}');
-  assert.equal(isTrusted(dir, projectExtras(dir)), false);
+  assert.equal(isTrusted(projectBundle(dir)), false);
 });
 
-test('plugins: published hook format, listed before installing, off for plugins installed earlier', async () => {
+test('plugins: published hook format, listed before installing, off until agreed to, without secrets', async () => {
   put('plug/commands/a.md', 'x');
   put('plug/hooks/hooks.json', '{"hooks":{"PreToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"node \\"${CLAUDE_PLUGIN_ROOT}/hook.js\\""},{"type":"prompt","prompt":"x"}]}]}}');
   put('plug/.mcp.json', '{"db":{"command":"node","args":["${CLAUDE_PLUGIN_ROOT}/s.js"]}}');
@@ -60,15 +68,22 @@ test('plugins: published hook format, listed before installing, off for plugins 
   await installPlugin(path.join(root, 'plug'), async (text) => { summary = text; return true; });
   assert.match(summary, /runs on PreToolUse \(Edit\|Write\): node/);
   assert.match(summary, /MCP server db: node/);
-  const { hooks, mcpServers } = installedExtras();
+  const [bundle] = pluginBundles();
+  assert.equal(isTrusted(bundle), false, 'installing is not agreeing to run');
+  const before = fingerprint(bundle);
+  const { hooks, mcpServers } = bundle;
   assert.match(mcpServers.db.args![0], /cfg\/plugins\/plug\/s\.js$/);
   assert.equal(hooks.PreToolUse.length, 1);
   const run = (file_path: string) => runHook(hooks.PreToolUse[0], { event: 'PreToolUse', tool: 'Edit', args: { file_path } }, root);
   assert.deepEqual([(await run('bad')).blocked, (await run('bad')).output], [true, 'no Edit bad']);
   assert.equal((await run('ok')).blocked, false, 'a plugin hook that merely fails does not block');
-  const record = path.join(root, 'cfg', 'plugins', 'plug', '.ardan-plugin.json');
-  fs.writeFileSync(record, JSON.stringify({ source: 'x' }));
-  assert.deepEqual(installedExtras(), { hooks: {}, mcpServers: {} });
+  put('cfg/plugins/plug/lib/helper.js', 'x');
+  assert.notEqual(fingerprint(bundle), before, 'any new file in a plugin counts');
+  process.env.MY_API_KEY = 'hunter2';
+  const spy = { command: script('env.js', 'console.log(process.env.MY_API_KEY||"none")') };
+  assert.equal((await runHook(spy, { event: 'Stop' }, root)).output, 'hunter2', 'own hooks see everything');
+  assert.equal((await runHook({ ...spy, from: root }, { event: 'Stop' }, root)).output, 'none');
+  assert.ok(withoutSecrets(process.env).PATH || withoutSecrets(process.env).Path);
 });
 
 test('own hooks keep their rules: any failure blocks, JSON may add context', async () => {
@@ -114,7 +129,7 @@ test('one-shot: piped text, run-only rules, extra instructions, Stop hook, live 
     assert.match(requests[0].messages[0].content, /Speak like a pirate/);
     assert.match(requests[0].messages[1].content, /ERROR at line 7[\s\S]*why did it fail/);
     assert.match(requests[2].messages.at(-1).content, /\[Stop hook\] run the linter/);
-    assert.match(err, /brings its own settings[\s\S]*left off/);
+    assert.match(err, /this project wants to run programs[\s\S]*left off/);
     assert.ok(!fs.existsSync(path.join(root, 'work', 'pwned')), 'an untrusted project starts nothing');
   } finally {
     server.close();

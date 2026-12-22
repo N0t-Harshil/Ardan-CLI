@@ -98,7 +98,8 @@ export class ProviderError extends Error {
   }
 }
 /** Permission answers. */
-export type PermissionAnswer = 'allow' | 'always' | 'deny';
+/** 'rule': allow and remember this exact call. 'tell': deny, and the user explains. */
+export type PermissionAnswer = 'allow' | 'always' | 'rule' | 'deny' | 'tell';
 
 /** A program Ardan starts, or the address of a server on the web. */
 export interface McpServerConfig {
@@ -138,6 +139,8 @@ export interface Settings {
   permissionRules?: { allow?: string[]; deny?: string[] };
   /** Command whose first output line is shown at the right of the status line; gets the session as JSON on stdin. */
   statusLine?: string;
+  /** Colours for a dark (default) or light terminal. */
+  theme?: 'dark' | 'light';
   /** Ring the terminal bell when a long task is done or a question waits (default true). */
   bell?: boolean;
   /** Context size in tokens; older messages are summarized at 80% of it. */

@@ -1,7 +1,7 @@
 // Ardan CLI entry: argument parsing, subcommands, REPL bootstrap.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fullTerminal, printBanner, readUserLine, dim, cyan, green, red, accent, bold } from './render.ts';
+import { fullTerminal, printBanner, setTheme, readUserLine, dim, cyan, green, red, accent, bold } from './render.ts';
 import { startRepl } from './repl.ts';
 import { findJob, jobStatus, killJob, listJobs, logFile, reportJob, startJob, waitForJob } from './jobs.ts';
 import { pluginCommand } from './plugins/install.ts';
@@ -139,6 +139,7 @@ const subcommand = positional[0];
 let settings: Settings;
 try {
   settings = loadSettings();
+  setTheme(settings.theme);
 } catch (error) {
   console.error(red(`✖ ${(error as Error).message}`));
   process.exit(1);

@@ -291,8 +291,8 @@ repository holds several plugins, Ardan lists the ones you can pick.
 A plugin is any folder with `skills/`, `commands/`, `agents/` or
 `output-styles/`, or a single `SKILL.md`, so skills and plugins published for
 Claude Code generally work. Their hooks and MCP servers
-work too: Ardan lists every program they would run before you install, and those
-then run without asking. Whatever a plugin asks the model to do goes through the
+work too: Ardan lists every program they would run before you install, and
+asks separately before it runs them (see below). Whatever a plugin asks the model to do goes through the
 usual permission prompts. Install only from people you trust.
 
 ### Custom slash commands
@@ -346,8 +346,22 @@ Put any of these in `~/.ardan/` instead to use them in every project.
 
 ### Settings that travel with a project
 Commit `.ardan/settings.json` (`hooks`, `mcpServers`, `permissionRules`) or
-`.mcp.json` to share them with your team. Ardan shows what they would run and
-asks before it uses them, and asks again when they change. `deny` rules always apply.
+`.mcp.json` to share them with your team. `deny` rules always apply.
+
+Nothing a project or plugin brings runs before you say yes. Ardan lists the
+programs and you choose: no, for this session, or until any of it changes. A
+change to a script they start counts too: it stays off until you have looked
+again. API keys and passwords in your environment are kept from these programs.
+They are still programs on your computer, so read the list. `/trust` shows what
+is allowed and takes it back.
+
+### While it works
+The input box stays open: type your next message and Enter queues it. Above it
+you see what Ardan and its sub-agents are doing and the checklist. `/btw
+<question>` asks something on the side without adding it to the conversation,
+`@name` hands a job to a sub-agent, `ctrl+r` searches your earlier messages, and
+`/theme` switches the colours for a light terminal. When Ardan asks permission
+you can also answer "No, and say what to do instead".
 
 Memory adds up: `~/.ardan/ARDAN.md` for how you like to work, then the
 `ARDAN.md`, `AGENTS.md` or `CLAUDE.md` of each folder from the repository's top

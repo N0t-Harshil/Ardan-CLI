@@ -1,9 +1,11 @@
 // Zero-dependency ANSI renderer.
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { stripVTControlCharacters } from 'node:util';
 import type { RenderEvent } from './agent.ts';
 import type { PermissionAnswer } from './types.ts';
-import { MarkdownStream, selectOption, shareKeyboard, turnHint, withKeyboard } from './ui.ts';
+import { MarkdownStream, isLive, selectOption, setActivity, shareKeyboard, withKeyboard } from './ui.ts';
 import { parseSingleCall } from './utils/tooljson.ts';
 
 const ENABLE_COLOR =
@@ -18,18 +20,23 @@ export const color = (code: string, text: string) =>
 
 export const dim = (text: string) => color('2', text);
 export const bold = (text: string) => color('1', text);
-export const red = (text: string) => color('91', text);
-export const green = (text: string) => color('92', text);
-export const yellow = (text: string) => color('93', text);
 
 // Ardan's theme: sky blue, Krishna blue and charcoal, in the 256 colours every terminal has
-const SKY = '38;5;117';
-const KRISHNA = '38;5;33';
-export const accent = (text: string) => color(SKY, text);
-export const cyan = (text: string) => color(KRISHNA, text);
+const THEMES = {
+  dark: { sky: '38;5;117', krishna: '38;5;33', back: '48;5;236', red: '91', green: '92', yellow: '93', logo: [117, 117, 75, 75, 33, 33] },
+  // the same blues, dark enough to read on white
+  light: { sky: '38;5;25', krishna: '38;5;26', back: '48;5;254', red: '38;5;160', green: '38;5;28', yellow: '38;5;130', logo: [39, 39, 33, 33, 26, 26] },
+};
+let theme = THEMES.dark;
+export const setTheme = (name: 'dark' | 'light' = 'dark'): void => void (theme = THEMES[name]);
+export const red = (text: string) => color(theme.red, text);
+export const green = (text: string) => color(theme.green, text);
+export const yellow = (text: string) => color(theme.yellow, text);
+export const accent = (text: string) => color(theme.sky, text);
+export const cyan = (text: string) => color(theme.krishna, text);
 export const line = (text: string) => color('38;5;240', text);
 /** Sky blue on charcoal: the chosen row and your own messages. */
-export const highlight = (text: string) => (ENABLE_COLOR ? `\x1b[48;5;236m${accent(text)}\x1b[49m` : text);
+export const highlight = (text: string) => (ENABLE_COLOR ? `\x1b[${theme.back}m${accent(text)}\x1b[49m` : text);
 
 /** Menus, the input box and formatted answers need a real terminal on both ends. */
 export const fullTerminal = (): boolean =>
@@ -41,7 +48,7 @@ const paintDiff = (line: string): string => {
 };
 
 export function clearLine(): void {
-  if (process.stdout.isTTY) process.stdout.write('\r\x1b[2K');
+  if (process.stdout.isTTY && !isLive()) process.stdout.write('\r\x1b[2K');
 }
 
 const LOGO = [
@@ -52,7 +59,6 @@ const LOGO = [
   '██║  ██║██║  ██║██████╔╝██║  ██║██║ ╚████║',
   '╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝',
 ];
-const LOGO_COLORS = [117, 117, 75, 75, 33, 33];
 
 export interface StartInfo {
   version: string;
@@ -63,7 +69,7 @@ export interface StartInfo {
   problem?: string;
 }
 
-/** Logo and session card in a terminal, one line everywhere else. */
+/** Logo with the session next to it in a terminal, one line everywhere else. */
 export function printBanner(info: StartInfo, full: boolean): void {
   const columns = process.stdout.columns || 80;
   if (!full || columns < 50) {
@@ -71,22 +77,30 @@ export function printBanner(info: StartInfo, full: boolean): void {
     if (info.problem) console.log(yellow(`⚑ ${info.problem}`));
     return;
   }
-  const inner = Math.min(64, columns - 4);
-  const center = (text: string, size: number) => ' '.repeat(Math.max(0, Math.floor((columns - size) / 2))) + text;
-  const fit = (text: string) => (text.length > inner - 13 ? `…${text.slice(14 - inner)}` : text);
-  const row = (label: string, value: string) =>
-    center(`${line('│')}  ${dim(label.padEnd(10))}${fit(value)}${' '.repeat(Math.max(0, inner - 12 - fit(value).length))}${line('│')}`, inner + 2);
+  const beside = columns >= 90;
+  const room = columns - (beside ? 60 : 13);
+  const home = os.homedir();
+  const folder = info.folder.startsWith(home) ? `~${info.folder.slice(home.length)}` : info.folder;
+  const fit = (text: string) => (text.length > room ? `…${text.slice(1 - room)}` : text);
+  const details = [
+    `${bold('Ardan')} ${dim(`${info.version} · the coding agent for any model`)}`,
+    '',
+    `${dim('model ')}  ${accent(fit(info.model))} ${dim(info.provider)}`,
+    `${dim('folder')}  ${fit(folder)}`,
+    info.problem ? yellow(`⚑ ${info.problem}`) : dim('/ commands · @ files · ! shell · ? help'),
+  ];
   console.log();
-  LOGO.forEach((line, index) => console.log(center(color(`38;5;${LOGO_COLORS[index]}`, line), 42)));
-  const tagline = 'the open coding agent for any model';
-  console.log(`\n${center(dim(tagline), tagline.length)}\n`);
-  console.log(center(line(`╭${'─'.repeat(inner)}╮`), inner + 2));
-  console.log(row('provider', info.provider));
-  console.log(row('model', info.model));
-  console.log(row('folder', info.folder));
-  console.log(center(line(`╰${'─'.repeat(inner)}╯`), inner + 2));
-  const status = info.problem ? `⚑ ${info.problem}` : `● ready · v${info.version}`;
-  console.log(center(info.problem ? yellow(status) : green(status), status.length));
+  LOGO.forEach((row, index) => console.log(`  ${color(`38;5;${theme.logo[index]}`, row)}${beside && details[index] ? `   ${details[index]}` : ''}`));
+  if (!beside) for (const detail of details) console.log(detail ? `  ${detail}` : '');
+}
+
+/** Paths inside the project read better without the long prefix. */
+export function shortPaths(text: string): string {
+  const root = process.cwd();
+  for (const prefix of [root, root.replace(/\\/g, '/')]) {
+    text = text.replaceAll(prefix + path.sep, '').replaceAll(`${prefix}/`, '').replaceAll(prefix, '.');
+  }
+  return text;
 }
 
 export interface Renderer {
@@ -247,7 +261,7 @@ export class LiveRenderer implements Renderer {
   /* -------------------------------------------------------- spinner */
 
   private startSpinner(label: string): void {
-    if (!this.showSpinner) return;
+    if (!this.showSpinner || setActivity(label)) return;
     this.waitingLabel = label;
     if (this.spinner) return;
     const frames = ['·', '✢', '✶', '✻', '✶', '✢'];
@@ -256,7 +270,7 @@ export class LiveRenderer implements Renderer {
       process.stdout.clearLine?.(0);
       process.stdout.cursorTo?.(0);
       const seconds = Math.floor((Date.now() - this.turnStarted) / 1000);
-      process.stdout.write(`${accent(`${icon} ${this.waitingLabel}…`)} ${dim(turnHint(`${seconds}s`, this.waitingLabel.length + 4))}`);
+      process.stdout.write(`${accent(`${icon} ${this.waitingLabel}…`)} ${dim(`(${seconds}s · ctrl+c to interrupt)`)}`);
     }, 180);
   }
 
@@ -318,6 +332,7 @@ export class LiveRenderer implements Renderer {
       }
       case 'text': {
         this.lastOutputWasText = true;
+        setActivity('Writing');
         this.displayText(event.text || '');
         break;
       }
@@ -325,19 +340,28 @@ export class LiveRenderer implements Renderer {
         this.stopSpinner();
         this.flushPending();
         this.ensureFreshLine();
-        const [, name, rest] = /^([\w-]*)([\s\S]*)$/.exec(event.call || event.tool || '')!;
-        this.print(`${accent('●')} ${bold(name)}${rest}`);
-        this.startSpinner(`Running ${event.tool}`);
+        const [, name, rest] = /^([\w-]*)([\s\S]*)$/.exec(shortPaths(event.call || event.tool || '').replace(/^TodoWrite/, 'Checklist'))!;
+        const space = (process.stdout.columns || Infinity) - name.length - 5;
+        this.print(`${accent('●')} ${bold(name)}${rest.length > space ? `${rest.slice(0, space - 2)}…)` : rest}`);
+        this.startSpinner(event.tool === 'TodoWrite' ? 'Planning' : `Running ${event.tool}`);
         break;
       }
       case 'tool_result': {
         this.stopSpinner();
         this.ensureFreshLine();
-        // paths inside the project read better without the long prefix
-        let result = (event.result || (event.ok ? 'done' : 'failed')).replaceAll(process.cwd() + path.sep, '');
+        if (isLive() && event.tool === 'TodoWrite' && event.ok) {
+          this.print(''); // the list itself stays in view below
+          this.startSpinner('Thinking');
+          break;
+        }
         const room = (process.stdout.columns || Infinity) - 9;
-        if (!result.includes('\n') && result.length > room) result = `${result.slice(0, room - 1)}…`;
-        this.print(event.ok ? `  ⎿  ${dim(result)}` : red(`  ⎿  ✖ ${result}`));
+        const lines = shortPaths(stripVTControlCharacters(event.result || (event.ok ? 'done' : 'failed')))
+          .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trimEnd().split('\n')
+          .map((text) => (text.length > room ? `${text.slice(0, room - 1)}…` : text));
+        lines.forEach((text, index) => {
+          const shown = `${event.ok ? '' : index ? '  ' : '✖ '}${text}`;
+          this.print(event.ok ? `  ${index ? ' ' : '⎿'}  ${dim(shown)}` : red(`  ${index ? ' ' : '⎿'}  ${shown}`));
+        });
         for (const line of event.diff || []) this.print(`     ${paintDiff(line)}`);
         if (process.stdout.isTTY) this.print('');
         this.startSpinner('Thinking');
@@ -375,18 +399,25 @@ export async function askPermission(
   call: string,
   preview: string[] = [],
   category = tool,
+  /** Offer to remember this exact command. */
+  rule = false,
 ): Promise<PermissionAnswer> {
   clearLine();
   if (fullTerminal()) {
-    console.log(`\n${yellow('╭─')} ${bold(tool)}`);
-    if (tool === 'Edit' || tool === 'Write') preview = preview.map(paintDiff);
-    for (const line of preview.length ? preview : [call]) console.log(`${yellow('│')} ${line}`);
-    console.log(`${yellow('╰─')} Allow this?`);
-    const choice = await selectOption(
-      ['Yes', `Yes, and allow all ${SCOPES[category] || category.replace('mcp:', 'tools of ')} this session`, 'No'],
-      { shortcuts: 'yan' },
-    );
-    return choice === 0 ? 'allow' : choice === 1 ? 'always' : 'deny';
+    const inner = shortPaths(call).replace(/^[\w-]+\((.*)\)( \[bg\])?$/s, '$1$2');
+    const isDiff = tool === 'Edit' || tool === 'Write';
+    console.log(`${yellow('╭─')} ${bold(tool)}${isDiff ? ` ${accent(inner)}` : ''}`);
+    for (const line of isDiff ? preview.map(paintDiff) : preview.length ? preview : [inner]) console.log(`${yellow('│')}  ${line}`);
+    console.log(yellow('╰─'));
+    const answers: Array<[string, string, PermissionAnswer]> = [
+      ['Yes', 'y', 'allow'],
+      [`Yes, and allow all ${SCOPES[category] || category.replace('mcp:', 'tools of ')} this session`, 'a', 'always'],
+      ...(rule ? [[`Yes, and never ask again for exactly this command`, 'e', 'rule'] as [string, string, PermissionAnswer]] : []),
+      ['No', 'n', 'deny'],
+      ['No, and say what to do instead', 't', 'tell'],
+    ];
+    const choice = await selectOption(answers.map(([label]) => label), { shortcuts: answers.map(([, letter]) => letter).join(''), title: 'Allow this?' });
+    return choice === null ? 'deny' : answers[choice][2];
   }
   console.log(yellow(`  ? ${bold(tool)} ${dim(call)}`));
   for (const line of preview) {

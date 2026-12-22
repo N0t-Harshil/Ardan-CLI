@@ -17,7 +17,8 @@ import { modelShell } from './tools/bash.ts';
 import { scanToolJson } from './utils/tooljson.ts';
 
 export interface PermissionGate {
-  (tool: ToolDef, args: Record<string, unknown>): Promise<boolean>;
+  /** A text means no, and is what the user wants instead. */
+  (tool: ToolDef, args: Record<string, unknown>): Promise<boolean | string>;
 }
 
 export interface RenderEvent {
@@ -215,6 +216,8 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
         const allowed = await permissionGate(tool, call.args);
         if (signal.aborted) {
           outcome = { ok: false, output: INTERRUPTED };
+        } else if (typeof allowed === 'string') {
+          outcome = { ok: false, output: `The user said no, and wants this instead: ${allowed}` };
         } else if (!allowed) {
           outcome = { ok: false, output: 'The user denied permission for this tool call. Stop asking for it; proceed differently or finish with what you have.' };
         } else {
@@ -226,6 +229,7 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
         }
       }
       const rendered = tool ? tool.renderResult(outcome) : { ok: false, text: outcome.output.slice(0, 150) };
+      if (outcome.output.startsWith('The user denied permission')) rendered.text = 'not allowed';
       onEvent({
         type: 'tool_result',
         ok: rendered.ok,

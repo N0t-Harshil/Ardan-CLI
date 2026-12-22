@@ -311,11 +311,10 @@ export function bashTool(): ToolDef {
       return `Bash(${String(args.command || '').slice(0, 90)})${bg}`;
     },
     renderResult(outcome) {
-      const firstLines = outcome.output.split('\n').slice(0, 4).join(' ⏎ ');
-      return {
-        ok: outcome.ok,
-        text: firstLines.slice(0, 200),
-      };
+      // the start says what ran, the end how it went
+      const lines = outcome.output.split('\n').filter((line) => line.trim());
+      const shown = lines.length > 6 ? [...lines.slice(0, 2), `… ${lines.length - 5} more lines`, ...lines.slice(-3)] : lines;
+      return { ok: outcome.ok, text: shown.map((line) => line.slice(0, 300)).join('\n') };
     },
   };
   return tool;
