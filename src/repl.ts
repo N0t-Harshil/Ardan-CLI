@@ -49,16 +49,21 @@ import {
   type CustomCommand,
   type SkillDef,
 } from './plugins/loader.ts';
-import { pluginCommand } from './plugins/install.ts';
+import { installedExtras, pluginCommand } from './plugins/install.ts';
+import { isTrusted, memoryFile, projectExtras, projectRequests, readMemory, trustProject, userMemoryFile, type Extras } from './project.ts';
 import { checkDue, cronTools, readSchedule, scheduleLabel } from './plugins/scheduler.ts';
 import { monitorNewData, pendingBgNotifications } from './tools/background.ts';
 import { restoreFileHistory, restoreFileHistoryAt, type FileCheckpoint } from './tools/files.ts';
 import {
+  HOOK_EVENTS,
   describeHookBlock,
   hookMatches,
   hooksFor,
   runHook,
+  type HookEvent,
+  type HookPayload,
 } from './plugins/hooks.ts';
+import { stripVTControlCharacters } from 'node:util';
 import { execSync, spawn } from 'node:child_process';
 import { autoPickProvider, createSessionProvider, loadSettings, ollamaModel, settingsPath, updateSettings } from './config.ts';
 import { resolveProviderName } from './providers/base.ts';
@@ -172,6 +177,14 @@ export interface ReplOptions {
   /** Command to run after edits, for this run only. */
   check?: string;
   printJson?: (result: object) => void;
+  /** One-shot: every event as it happens. */
+  onEvent?: (event: RenderEvent) => void;
+  /** One-shot: text that was piped in. */
+  piped?: string;
+  /** Added to the system prompt. */
+  extraSystem?: string;
+  /** Permission rules for this run only. */
+  rules?: { allow: string[]; deny: string[] };
 }
 
 export async function startRepl(options: ReplOptions): Promise<void> {
@@ -196,6 +209,49 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   const mcpServers: McpServer[] = [];
   const mcpTools: ToolDef[] = [];
   let activeWorkdir = workdir;
+
+  /* ---------------------------------- from the project and from plugins */
+  const loadExtras = (): Extras => {
+    const { hooks, mcpServers } = installedExtras();
+    const project = projectExtras(workdir);
+    const trusted = isTrusted(workdir, project);
+    for (const [event, entries] of Object.entries(trusted ? project.hooks : {})) hooks[event] = [...(hooks[event] || []), ...entries];
+    return {
+      hooks,
+      mcpServers: { ...mcpServers, ...(trusted ? project.mcpServers : {}) },
+      // forbidding something needs no trust
+      permissionRules: { allow: trusted ? project.permissionRules.allow : [], deny: project.permissionRules.deny },
+    };
+  };
+  let extras: Extras;
+  try {
+    const project = projectExtras(workdir);
+    const requests = projectRequests(project);
+    if (requests.length && !isTrusted(workdir, project)) {
+      console.log(yellow('  ⚑ this project brings its own settings:'));
+      for (const request of requests) console.log(`      ${request}`);
+      if (fullTerminal() && !options.oneShot) {
+        const answer = await selectOption(['No, leave them off', 'Yes, I trust this project'], { title: 'Use them? They run programs or skip questions. Say yes only if you trust who wrote this project.' });
+        if (answer === 1) trustProject(workdir, project);
+      } else console.log(dim('    left off; start ardan here once without a task to decide'));
+    }
+    extras = loadExtras();
+  } catch (error) {
+    console.error(red(`✖ ${(error as Error).message}`));
+    process.exitCode = 1;
+    return;
+  }
+  const activeHooks = (): Pick<Settings, 'hooks'> => {
+    const hooks: NonNullable<Settings['hooks']> = { ...settings.hooks };
+    for (const [event, entries] of Object.entries(extras.hooks)) hooks[event] = [...(hooks[event] || []), ...entries];
+    return { hooks };
+  };
+  const activeRules = (): Settings['permissionRules'] => {
+    const all = (kind: 'allow' | 'deny'): string[] => [settings.permissionRules, extras.permissionRules, options.rules].flatMap((rules) => rules?.[kind] || []);
+    return { allow: all('allow'), deny: all('deny') };
+  };
+  /** The user's own servers win a name collision. */
+  const allServers = (): NonNullable<Settings['mcpServers']> => ({ ...extras.mcpServers, ...settings.mcpServers });
 
   /* ------------------------------------------------------------- MCP */
   /** Servers that did not connect, by name. */
@@ -227,7 +283,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       return undefined;
     }
   };
-  await Promise.all(Object.entries(settings.mcpServers || {}).map(([name, config]) => connectMcp(name, config)));
+  await Promise.all(Object.entries(allServers()).map(([name, config]) => connectMcp(name, config)));
 
   /* -------------------------------------- plugins: commands/agents/skills */
   const plugins: {
@@ -239,7 +295,12 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     agents: loadAgents(workdir),
     skills: loadSkills(workdir),
   };
-  const reloadPlugins = (): void => {
+  const reloadPlugins = async (): Promise<void> => {
+    const before = allServers();
+    extras = loadExtras();
+    const now = allServers();
+    for (const name of Object.keys(before)) if (!now[name]) disconnectMcp(name);
+    for (const [name, config] of Object.entries(now)) if (!before[name]) await connectMcp(name, config);
     plugins.commands = loadCommands(workdir);
     plugins.agents = loadAgents(workdir);
     plugins.skills = loadSkills(workdir);
@@ -263,7 +324,6 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   const activeProvider = { current: provider };
   let rendererRef: { setSuppressedNames(names: string[]): void } | undefined;
 
-  const activeDir = (): string => activeWorkdir;
 
   const recordUsage = (model: string, usage: Usage): void => {
     store.append({ type: 'usage', model, ...usage });
@@ -348,6 +408,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
       // what it found so far is worth more than an error
       if (result.outOfSteps) result = await run('You are out of steps. Write your report now from what you have, and say what is missing.', [], 1);
       if (result.failed && !result.text) throw new Error(failure);
+      await fireHooks('SubagentStop');
       return result.text || '(the sub-agent returned nothing)';
     } finally {
       subAgents.delete(me);
@@ -358,10 +419,10 @@ Your last message is the report, and all that the main agent sees: answer the jo
     history[0] = {
       role: 'system',
       content: systemPrompt({
-        workdir: activeDir(),
+        workdir: activeWorkdir,
         providerLabel: `${providerName} (${activeProvider.current.model})`,
         planMode,
-        memory: readMemory(activeDir()),
+        memory: readMemory(activeWorkdir),
         agentsSummary: plugins.agents.length
           ? plugins.agents.map((a) => `  - ${a.name}: ${a.description}`).join('\n')
           : undefined,
@@ -369,10 +430,11 @@ Your last message is the report, and all that the main agent sees: answer the jo
           ? plugins.skills.map((s) => `  - ${s.name}: ${s.description}`).join('\n')
           : undefined,
         outputStyle: activeOutputStyle(),
-      }),
+      }) + [sessionNotes, options.extraSystem].filter(Boolean).map((text) => `\n\n${text}`).join(''),
     };
   };
 
+  let sessionNotes = ''; // from SessionStart hooks
   let outputStyles = loadOutputStyles(workdir);
   let activeStyleName: string | undefined;
   const activeOutputStyle = (): string | undefined => {
@@ -441,14 +503,16 @@ Your last message is the report, and all that the main agent sees: answer the jo
   rendererRef.setSuppressedNames(tools.map((tool) => tool.name));
 
   /* ------------------------------------------------------ SessionStart */
-  for (const entry of hooksFor(settings, 'SessionStart')) {
+  for (const entry of hooksFor(activeHooks(), 'SessionStart')) {
     const result = await runHook(
       entry,
       { event: 'SessionStart', session: store.id, cwd: activeWorkdir },
       activeWorkdir,
     );
     if (result.systemMessage) console.log(dim(`  ⚑ ${result.systemMessage}`));
+    if (result.context) sessionNotes += `\n${result.context}`;
   }
+  if (sessionNotes) buildSystem();
 
   /* --------------------------------- idle poller: bg tasks + scheduler */
   let turnRunning = false;
@@ -491,6 +555,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
   // drawn over the one on the screen.
   let asking = false;
   let turnSignal: AbortSignal | undefined;
+  let turnStartedAt = Infinity;
   let questions: Promise<unknown> = Promise.resolve();
   const held: RenderEvent[] = [];
   const emit = (event: RenderEvent): void => void (asking ? held.push(event) : renderer.event(event));
@@ -498,6 +563,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
     const turn = questions.then(async () => {
       asking = true;
       renderer.stopSpinner();
+      if (Date.now() - turnStartedAt > 10_000) callUser('Ardan has a question');
       try {
         return await ask();
       } finally {
@@ -516,7 +582,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
     tool: ToolDef,
     args: Record<string, unknown>,
   ): Promise<boolean> => {
-    for (const entry of hooksFor(settings, 'PreToolUse')) {
+    for (const entry of hooksFor(activeHooks(), 'PreToolUse')) {
       if (!hookMatches(entry, tool.name)) continue;
       const result = await runHook(
         entry,
@@ -536,7 +602,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
       triedToWrite = true;
       if (fullTerminal()) quietDiff = { tool: tool.name, lines: previewCall(tool, args, activeWorkdir) };
     }
-    const rule = checkRules(settings.permissionRules, tool, args, activeWorkdir);
+    const rule = checkRules(activeRules(), tool, args, activeWorkdir);
     if (rule === 'deny') {
       console.log(red(`  ✖ ${tool.name} denied by a permission rule`));
       return false;
@@ -652,7 +718,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
     args: unknown,
     outcome: { ok: boolean },
   ): Promise<void> => {
-    for (const entry of hooksFor(settings, 'PostToolUse')) {
+    for (const entry of hooksFor(activeHooks(), 'PostToolUse')) {
       if (!hookMatches(entry, tool)) continue;
       const result = await runHook(
         entry,
@@ -670,7 +736,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
   // and both would write to the same history.
   let turnQueue: Promise<unknown> = Promise.resolve();
   const runTurn = (input: string, prefix?: string): Promise<boolean> => {
-    const turn = turnQueue.then(() => executeChecked(input, prefix));
+    const turn = turnQueue.then(() => executeToStop(input, prefix));
     turnQueue = turn.catch(() => undefined);
     return turn;
   };
@@ -686,6 +752,47 @@ Your last message is the report, and all that the main agent sees: answer the jo
   };
   let checkCommand = options.check || readCheck();
   const MAX_FIXES = 3;
+
+  /** Stop hooks may send the model back to work, a few times at most. */
+  const executeToStop = async (input: string, prefix?: string): Promise<boolean> => {
+    let ok = await executeChecked(input, prefix);
+    for (let again = 0; ok && again < 5; again++) {
+      const reason = await fireHooks('Stop', { stopHookActive: again > 0 });
+      if (reason === undefined) break;
+      console.log(dim(`  ↻ a Stop hook asks for more: ${reason.slice(0, 140)}`));
+      ok = await executeChecked(`[Stop hook] ${reason}`);
+    }
+    void refreshStatusLine();
+    return ok;
+  };
+
+  /** Runs the hooks of a moment; resolves to the reason when one of them blocks. */
+  const fireHooks = async (event: HookEvent, fields: Partial<HookPayload> = {}): Promise<string | undefined> => {
+    let reason: string | undefined;
+    for (const entry of hooksFor(activeHooks(), event)) {
+      const result = await runHook(entry, { event, session: store.id, cwd: activeWorkdir, ...fields }, activeWorkdir);
+      if (result.systemMessage) console.log(dim(`  ⚑ ${result.systemMessage}`));
+      if (result.blocked) reason ??= describeHookBlock(result);
+    }
+    return reason;
+  };
+
+  /** Someone who looked away should notice. */
+  const callUser = (message: string): void => {
+    if (fullTerminal() && settings.bell !== false) process.stdout.write('\x07');
+    void fireHooks('Notification', { message });
+  };
+
+  let statusText = '';
+  const refreshStatusLine = async (): Promise<void> => {
+    if (!settings.statusLine || !fullTerminal()) return;
+    const { output } = await runHook({ command: settings.statusLine, timeout: 5 }, {
+      event: 'StatusLine', session: store.id, cwd: activeWorkdir,
+      status: { provider: providerName, model: activeProvider.current.model, contextTokens: contextUsed, planMode, permissions: settings.permissions },
+    }, activeWorkdir);
+    statusText = stripVTControlCharacters(output.split('\n')[0]).slice(0, 100);
+    await aroundPrompt(() => undefined); // draws an open input box again
+  };
 
   /** One turn, then the check command; failures go back to the model to fix. */
   const executeChecked = async (input: string, prefix?: string): Promise<boolean> => {
@@ -725,13 +832,11 @@ Your last message is the report, and all that the main agent sees: answer the jo
 
   /** Resolves to false when the turn failed or was blocked. */
   const executeTurn = async (input: string, prefix?: string): Promise<boolean> => {
-    const fullPrefix = [
+    const parts = [
       sessionGoal ? `[active goal: ${sessionGoal} — steer replies and steps toward it; /goal stop clears it]` : undefined,
       prefix,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-    for (const entry of hooksFor(settings, 'UserPromptSubmit')) {
+    ];
+    for (const entry of hooksFor(activeHooks(), 'UserPromptSubmit')) {
       const hookResult = await runHook(
         entry,
         { event: 'UserPromptSubmit', prompt: input, session: store.id, cwd: activeWorkdir },
@@ -741,7 +846,9 @@ Your last message is the report, and all that the main agent sees: answer the jo
         console.log(red(`  ✖ submit blocked by hook — ${describeHookBlock(hookResult).slice(0, 140)}`));
         return false;
       }
+      parts.push(hookResult.context);
     }
+    const fullPrefix = parts.filter(Boolean).join('\n\n');
     const limit = settings.contextTokens || (providerName === 'ollama' ? NUM_CTX : 128_000);
     if (contextUsed > limit * 0.8) {
       try {
@@ -763,6 +870,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
     const onSigint = () => controller.abort();
     process.once('SIGINT', onSigint);
     turnSignal = controller.signal;
+    turnStartedAt = startedAt;
     try {
       renderer.startTurn();
       const result = await runAgentLoop({
@@ -776,6 +884,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
         maxTurns: settings.maxTurns,
         permissionGate,
         onEvent: (event) => {
+          options.onEvent?.(event);
           if (event.type === 'error') failure = event.text || '';
           if (event.type === 'tool_call') quietDiff = undefined;
           emit(event.type === 'tool_result' && event.ok && event.tool === quietDiff?.tool ? { ...event, diff: quietDiff?.lines } : event);
@@ -813,6 +922,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
         console.log(yellow('\n  ⏹ interrupted — type your next message'));
       } else if (!result.failed && fullTerminal() && Date.now() - startedAt >= 2000) {
         const seconds = Math.round((Date.now() - startedAt) / 1000);
+        if (seconds >= 20) callUser('Ardan is done');
         console.log(dim(`\n  ✓ done in ${seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`}`));
       }
       return !result.aborted && !result.failed;
@@ -894,7 +1004,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
 
   const exitRepl = async (code = 0): Promise<never> => {
     clearInterval(poller);
-    for (const entry of hooksFor(settings, 'SessionEnd')) {
+    for (const entry of hooksFor(activeHooks(), 'SessionEnd')) {
       await runHook(entry, { event: 'SessionEnd', session: store.id, cwd: activeWorkdir }, activeWorkdir);
     }
     const probe = { workdir: activeWorkdir, sessionId: store.id, signal: new AbortController().signal, state: sharedState };
@@ -990,6 +1100,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
     contextUsed = 0;
     const older = store.olderTranscript();
     if (!older) return false;
+    await fireHooks('PreCompact');
     const summary = withSummary ? await summarize(older) : undefined;
     const before = store.userTurns();
     store.compact(summary);
@@ -1016,7 +1127,7 @@ Your last message is the report, and all that the main agent sees: answer the jo
     goal: sessionGoal,
     planMode,
     prompts: store.eventsOfType('user').map((event) => String(event.text)),
-    mcp: Object.entries(settings.mcpServers || {}).map(([name, config]) => {
+    mcp: Object.entries(allServers()).map(([name, config]) => {
       const server = mcpServers.find((entry) => entry.serverName === name);
       return {
         name,
@@ -1058,13 +1169,13 @@ Your last message is the report, and all that the main agent sees: answer the jo
 
 The file starts with frontmatter between --- lines: "name: ${name}" and "description:", one line that says what it does and when to use it, because the model chooses by that line alone.${kind === 'skill' ? '' : ' Add "tools:" with a comma-separated list of only the tools it needs (Read, Grep, Glob, Bash, Edit, Write, WebFetch, WebSearch).'}
 Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and a short example' : 'its role, how it should work, and exactly what its report must contain'}. Look at this project first where that makes them more precise. Keep it under 80 lines, and write only this file.`);
-    reloadPlugins();
+    await reloadPlugins();
     const made = kind === 'skill' ? plugins.skills.some((entry) => entry.name === name) : plugins.agents.some((entry) => entry.name === name);
     console.log(made ? green(`  ● ${kind} '${name}' is ready${kind === 'skill' ? `: /${name}` : ''}`) : yellow(`  ⚑ ${file} was not created`));
   };
 
   const mcpCommand = async ([action, name, ...rest]: string[]): Promise<void> => {
-    const servers = settings.mcpServers || {};
+    const servers = allServers();
     const save = (next: NonNullable<Settings['mcpServers']>): void => {
       settings.mcpServers = next;
       updateSettings({ mcpServers: next });
@@ -1074,7 +1185,7 @@ Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and
       // the quotes around "C:/My Files" keep it together
       const words = [...rest.join(' ').replace(/^-- /, '').matchAll(/"([^"]*)"|(\S+)/g)].map(([, quoted, bare]) => quoted ?? bare);
       const config: McpServerConfig = /^https?:/.test(words[0]) ? { url: words[0] } : { command: words[0], args: words.slice(1) };
-      save({ ...servers, [name]: config });
+      save({ ...settings.mcpServers, [name]: config });
       console.log(dim(`  connecting to ${name} ...`));
       if (!await connectMcp(name, config) && mcpFailed.get(name)?.loginChallenge && fullTerminal()) {
         if (await selectOption(['Yes, open the browser', 'Not now'], { title: `${name} needs a login. Log in now?`, shortcuts: 'yn' }) === 0) return await mcpCommand(['login', name]);
@@ -1094,8 +1205,9 @@ Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and
       return;
     }
     if (action === 'remove') {
+      if (!settings.mcpServers?.[name]) throw new Error(`${name} comes with ${installedExtras().mcpServers[name] ? 'a plugin: remove the plugin' : 'this project (.mcp.json)'}`);
       disconnectMcp(name);
-      const { [name]: _removed, ...others } = servers;
+      const { [name]: _removed, ...others } = settings.mcpServers;
       save(others);
       if (config.url && !Object.values(others).some((other) => other.url === config.url)) forgetLogin(config.url);
       console.log(green(`  ● removed ${name}`));
@@ -1277,15 +1389,16 @@ Below it write the instructions: ${kind === 'skill' ? 'concrete steps, rules and
       }
       case '/memory': {
         // the file in use: a new ARDAN.md would hide an AGENTS.md or CLAUDE.md
-        const memoryPath = memoryFile(activeWorkdir) || path.join(activeWorkdir, 'ARDAN.md');
+        const everywhere = rest[0] === 'add-everywhere';
+        const memoryPath = everywhere ? userMemoryFile() : memoryFile(activeWorkdir) || path.join(activeWorkdir, 'ARDAN.md');
         const isNew = !fs.existsSync(memoryPath);
-        if (isNew) fs.writeFileSync(memoryPath, '# Project notes for the coding agent\n');
-        const note = rest[0] === 'add' ? rest.slice(1).join(' ') : '';
+        if (isNew) fs.writeFileSync(memoryPath, everywhere ? '# How I like to work\n' : '# Project notes for the coding agent\n');
+        const note = rest[0] === 'add' || everywhere ? rest.slice(1).join(' ') : '';
         if (note) {
           const text = fs.readFileSync(memoryPath, 'utf8');
           fs.appendFileSync(memoryPath, `${text.endsWith('\n') ? '' : '\n'}- ${note}\n`);
           buildSystem();
-          console.log(green(`  ● added to ${path.basename(memoryPath)}`));
+          console.log(green(`  ● added to ${memoryPath}`));
         } else if (arg === 'open') openInEditor(memoryPath);
         else console.log(`  ${isNew ? 'created' : 'memory file:'} ${cyan(memoryPath)} ${dim('(read at the start of every session)')}`);
         return;
@@ -1336,7 +1449,7 @@ Include only what an agent could not see at a glance: the exact commands to buil
             if (!process.stdin.isTTY) throw new Error('not a terminal: start ardan with --yes to confirm');
             return /^y(es)?$/i.test((await readUserLine('  continue? [y/n] ')).trim());
           });
-          reloadPlugins();
+          await reloadPlugins();
           console.log(result);
           return;
         }
@@ -1361,7 +1474,7 @@ Include only what an agent could not see at a glance: the exact commands to buil
       case '/hooks': {
         const configured = (settings.hooks || {}) as Record<string, Array<{ matcher?: string; command: string }>>;
         const [action, event, which, ...words] = rest;
-        if (action === 'add' && words.length && ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'SessionEnd'].includes(event)) {
+        if (action === 'add' && words.length && (HOOK_EVENTS as string[]).includes(event)) {
           configured[event] = [...(configured[event] || []), { ...(which === '*' ? {} : { matcher: which }), command: words.join(' ') }];
         } else if (action === 'remove' && configured[event]?.[Number(which) - 1]) {
           configured[event] = configured[event].filter((_entry, index) => index !== Number(which) - 1);
@@ -1390,14 +1503,14 @@ Include only what an agent could not see at a glance: the exact commands to buil
       }
       case '/mcp': {
         if (arg) return await mcpCommand(rest);
-        if (!Object.keys(settings.mcpServers || {}).length && !mcpServers.length) {
+        if (!Object.keys(allServers()).length) {
           console.log(dim('  no MCP servers yet; in a shell: ardan mcp add <name> <https://address> or ardan mcp add <name> -- <command>'));
           return;
         }
         for (const server of mcpServers) {
           console.log(`  ${green('●')} ${server.serverName}`);
         }
-        for (const name of Object.keys(settings.mcpServers || {})) {
+        for (const name of Object.keys(allServers())) {
           if (!mcpServers.some((server) => server.serverName === name)) console.log(`  ${red('✖')} ${name} ${dim('(did not connect, see the start of this session)')}`);
         }
         console.log(`  connected servers: ${mcpServers.length}, mcp tools: ${mcpTools.length}`);
@@ -1681,6 +1794,12 @@ Include only what an agent could not see at a glance: the exact commands to buil
           console.log(green(`  ● thinking ${rest[1]}`));
           return;
         }
+        if (rest[0] === 'bell' && ['on', 'off'].includes(rest[1])) {
+          settings.bell = rest[1] === 'on';
+          updateSettings({ bell: settings.bell });
+          console.log(green(`  ● sound ${rest[1]}`));
+          return;
+        }
         openInEditor(settingsPath());
         console.log(dim('  changes apply on the next start'));
         return;
@@ -1765,7 +1884,7 @@ Include only what an agent could not see at a glance: the exact commands to buil
     });
 
   if (options.oneShot) {
-    const prefix = expandMentions(options.oneShot);
+    const prefix = [options.piped && `[piped input]\n${options.piped}`, expandMentions(options.oneShot)].filter(Boolean).join('\n\n') || undefined;
     const ok = await runTurn(options.oneShot, prefix);
     if (options.printJson) {
       const usage = store.eventsOfType('usage');
@@ -1841,7 +1960,7 @@ Include only what an agent could not see at a glance: the exact commands to buil
     const limit = settings.contextTokens || (providerName === 'ollama' ? NUM_CTX : 128_000);
     const k = (tokens: number) => `${(tokens / 1000).toFixed(tokens < 10_000 ? 1 : 0)}k`;
     const used = contextUsed ? ` · ${k(contextUsed)}/${k(limit)} (${Math.round((contextUsed / limit) * 100)}%)` : '';
-    return [`${mode} · shift+tab · ? for help`, `${providerName} · ${activeProvider.current.model}${used}`];
+    return [`${mode} · shift+tab · ? for help`, statusText || `${providerName} · ${activeProvider.current.model}${used}`];
   };
   /** asks -> file changes allowed -> plan -> asks; for this session only. */
   const cycleMode = (): void => {
@@ -1851,6 +1970,7 @@ Include only what an agent could not see at a glance: the exact commands to buil
     if (planMode !== wasPlan) rebuildTools();
   };
 
+  void refreshStatusLine();
   while (true) {
     const line = fullTerminal()
       ? nextQueued() ?? await promptBox({ history: inputHistory, suggest, status, onShiftTab: cycleMode })
@@ -1875,14 +1995,4 @@ async function closeHttpPool(): Promise<void> {
     pool.destroy().catch(() => undefined),
     new Promise((resolve) => setTimeout(resolve, 500).unref()),
   ]);
-}
-
-function memoryFile(workdir: string): string | undefined {
-  // projects set up for other agents work as they are
-  return ['ARDAN.md', 'AGENTS.md', 'CLAUDE.md'].map((name) => path.join(workdir, name)).find((file) => fs.existsSync(file));
-}
-
-function readMemory(workdir: string): string | undefined {
-  const file = memoryFile(workdir);
-  return file && fs.readFileSync(file, 'utf8');
 }

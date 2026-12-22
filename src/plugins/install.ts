@@ -1,14 +1,15 @@
 // Plugin installer: `ardan plugin install|list|update|remove` and `/plugins`.
-// A plugin is a folder with any of skills/, commands/, agents/ and
-// output-styles/, or a single skill (SKILL.md at its root). It is copied to
-// <config dir>/plugins/<name>, where loader.ts picks it up. Installing only
-// copies text: nothing from a plugin runs until the user or model invokes it,
-// and then it goes through the normal permission prompts.
+// A plugin is a folder with any of skills/, commands/, agents/, output-styles/,
+// hooks/hooks.json and .mcp.json, or a single skill (SKILL.md at its root). It is copied to
+// <config dir>/plugins/<name>, where loader.ts picks it up. Installing
+// copies files. Hooks and MCP servers do run by themselves later, so the
+// question before installing lists every one of them.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { configDir } from '../session.ts';
+import { describeExtras, pluginExtras, type Extras } from '../project.ts';
 import { listMarkdown, parseFrontmatter } from './loader.ts';
 
 const RECORD = '.ardan-plugin.json';
@@ -16,6 +17,8 @@ const RECORD = '.ardan-plugin.json';
 interface PluginRecord {
   source: string;
   commit?: string;
+  /** The user agreed to its hooks and MCP servers, shown before installing. */
+  runs?: boolean;
 }
 
 const pluginsRoot = (): string => path.join(configDir(), 'plugins');
@@ -66,6 +69,8 @@ function describe(dir: string): string[] {
     ['commands', listMarkdown(path.join(dir, 'commands')).map((file) => `/${base(file)}`)],
     ['agents', listMarkdown(path.join(dir, 'agents')).map(base)],
     ['output styles', listMarkdown(path.join(dir, 'output-styles')).map(base)],
+    ['hooks', fs.existsSync(path.join(dir, 'hooks', 'hooks.json')) ? ['yes'] : []],
+    ['MCP servers', fs.existsSync(path.join(dir, '.mcp.json')) ? ['yes'] : []],
   ];
   return groups.filter(([, names]) => names.length).map(([label, names]) => `${label}: ${names.join(', ')}`);
 }
@@ -165,12 +170,13 @@ export async function installPlugin(source: string, confirm: Confirm): Promise<s
     }
     const name = pluginName(dir, fallback);
     const target = path.join(pluginsRoot(), name);
-    const unsupported = ['hooks', '.mcp.json', '.lsp.json'].filter((entry) => fs.existsSync(path.join(dir, entry)));
+    const runs = describeExtras(pluginExtras(dir));
+    record.runs = runs.length > 0;
     const summary = [
       `${fs.existsSync(target) ? 'Replace' : 'Install'} '${name}' from ${record.source}${record.commit ? ` @ ${record.commit}` : ''}`,
       ...contents.map((line) => `  ${line}`),
-      ...(unsupported.length ? [`  not used by Ardan: ${unsupported.join(', ')} (set these up in settings.json)`] : []),
-      '  These are instructions for the model. Only install from people you trust.',
+      ...(runs.length ? ['  It runs these programs on this computer by itself:', ...runs.map((line) => `    ${line}`)] : []),
+      `  ${runs.length ? 'Programs run without asking again.' : 'These are instructions for the model.'} Only install from people you trust.`,
     ].join('\n');
     if (!(await confirm(summary))) return 'cancelled, nothing was installed';
 
@@ -193,6 +199,22 @@ export async function installPlugin(source: string, confirm: Confirm): Promise<s
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+}
+
+/** Hooks and MCP servers of the installed plugins whose list the user agreed to. */
+export function installedExtras(): Pick<Extras, 'hooks' | 'mcpServers'> {
+  const all: Pick<Extras, 'hooks' | 'mcpServers'> = { hooks: {}, mcpServers: {} };
+  for (const name of installedPlugins()) {
+    if (!readRecord(name)?.runs) continue; // installed before Ardan ran these, or copied by hand
+    try {
+      const { hooks, mcpServers } = pluginExtras(path.join(pluginsRoot(), name));
+      for (const [event, entries] of Object.entries(hooks)) (all.hooks[event] ||= []).push(...entries);
+      Object.assign(all.mcpServers, mcpServers);
+    } catch (error) {
+      console.error(`  ⚑ plugin ${name}: ${(error as Error).message}`);
+    }
+  }
+  return all;
 }
 
 export const installedPlugins = (): string[] => subdirs(pluginsRoot()).filter((name) => !name.startsWith('.'));

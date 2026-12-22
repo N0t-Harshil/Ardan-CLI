@@ -136,6 +136,10 @@ export interface Settings {
   maxThinkingTokens?: number;
   /** "Tool" or "Tool(pattern)", * matches anything. Deny wins, even over --yes. */
   permissionRules?: { allow?: string[]; deny?: string[] };
+  /** Command whose first output line is shown at the right of the status line; gets the session as JSON on stdin. */
+  statusLine?: string;
+  /** Ring the terminal bell when a long task is done or a question waits (default true). */
+  bell?: boolean;
   /** Context size in tokens; older messages are summarized at 80% of it. */
   contextTokens?: number;
   /** Sub-agent name (or "default") -> "provider" or "provider/model". */

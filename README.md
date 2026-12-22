@@ -290,11 +290,10 @@ repository holds several plugins, Ardan lists the ones you can pick.
 
 A plugin is any folder with `skills/`, `commands/`, `agents/` or
 `output-styles/`, or a single `SKILL.md`, so skills and plugins published for
-Claude Code generally work. Their hooks and MCP servers are not loaded; Ardan
-tells you when a plugin has some. You see what is inside and confirm before
-anything is installed, installing never runs plugin code, and whatever a plugin
-asks the model to do goes through the usual permission prompts. Plugins are
-still instructions the model follows, so install only from people you trust.
+Claude Code generally work. Their hooks and MCP servers
+work too: Ardan lists every program they would run before you install, and those
+then run without asking. Whatever a plugin asks the model to do goes through the
+usual permission prompts. Install only from people you trust.
 
 ### Custom slash commands
 `.ardan/commands/changelog.md`:
@@ -345,6 +344,23 @@ To run some of them on a cheaper or faster model, route them in
 
 Put any of these in `~/.ardan/` instead to use them in every project.
 
+### Settings that travel with a project
+Commit `.ardan/settings.json` (`hooks`, `mcpServers`, `permissionRules`) or
+`.mcp.json` to share them with your team. Ardan shows what they would run and
+asks before it uses them, and asks again when they change. `deny` rules always apply.
+
+Memory adds up: `~/.ardan/ARDAN.md` for how you like to work, then the
+`ARDAN.md`, `AGENTS.md` or `CLAUDE.md` of each folder from the repository's top
+down to where you are. A line `@docs/style.md` pulls that file in.
+
+### In scripts
+```bash
+cat build.log | ardan "why did this fail?"
+ardan --json --max-turns 10 --allow "Bash(npm test)" "fix the tests"   # one result as JSON
+ardan --stream-json "review src/"                                      # every event as it happens
+ardan --worktree try-it "rewrite the parser"                           # in a branch and folder of its own
+```
+
 ### MCP servers
 
 ```bash
@@ -378,7 +394,13 @@ only by you on Mac and Linux, and renewed on their own. If a server only accepts
 Hooks receive the event as JSON on stdin. A `PreToolUse` hook that exits
 non-zero (or prints `{"decision":"block"}`) stops the tool, and its output
 is shown to the model as the reason. Events: `PreToolUse`, `PostToolUse`,
-`UserPromptSubmit`, `SessionStart`, `SessionEnd`.
+`UserPromptSubmit`, `SessionStart`, `Stop` (a failing one sends the model back
+to work), `SubagentStop`, `PreCompact`, `Notification` and `SessionEnd`. JSON
+output `{"hookSpecificOutput":{"additionalContext":"..."}}` adds text for the model.
+
+### Status line
+`"statusLine": "node my-status.js"` in `settings.json` shows the first line your
+command prints. It gets the model, folder and context size as JSON on stdin.
 
 ### Language servers
 

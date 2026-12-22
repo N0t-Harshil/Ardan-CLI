@@ -59,6 +59,8 @@ export function loadSettings(): Settings {
     maxThinkingTokens: Number(stored.maxThinkingTokens ?? 4096),
     lspServers: stored.lspServers || {},
     permissionRules: stored.permissionRules || {},
+    statusLine: typeof stored.statusLine === 'string' ? stored.statusLine : undefined,
+    bell: stored.bell !== false,
     contextTokens: Number(stored.contextTokens) || undefined,
     agentRouting: stored.agentRouting || {},
   } satisfies Settings;

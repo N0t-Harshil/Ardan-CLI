@@ -23,6 +23,7 @@ import { PROVIDER_META, resolveProviderName } from './providers/base.ts';
 
 import { pickSession, runSetup } from './setup.ts';
 import { readSecret } from './ui.ts';
+import { enterWorktreeTool } from './tools/worktree.ts';
 import type { Settings } from './types.ts';
 
 export const VERSION = '0.6.0';
@@ -32,6 +33,7 @@ const USAGE = `${bold('Ardan')} ${dim(VERSION)} — open coding agent (openclaud
 ${bold('Usage')}
   ardan                       interactive REPL
   ardan "<task>"              one-shot agent run (scripts, CI)
+  cat log.txt | ardan "<task>"   the piped text goes along with the task
   echo "<task>" | ardan       piped: each line is a prompt, /command or !shell
   ardan --continue            resume the latest session for this folder
   ardan --resume [id]         pick an earlier session to continue
@@ -43,6 +45,12 @@ ${bold('Options')}
   -y, --yes                   auto-accept tool calls (for scripts/CI)
       --check <command>       run after edits; failures go back to the model (e.g. "npm test")
       --json                  one-shot: print one JSON result on stdout, progress on stderr
+      --stream-json           one-shot: every event as a JSON line, then the result
+      --allow <rule>          allow without asking, e.g. "Bash(npm test)"; may be repeated, as may --deny
+      --max-turns <n>         stop after this many steps
+      --effort <level>        low | medium | high, for this run
+      --system <text>         extra instructions for this run
+      --worktree <name>       work in a separate git worktree and branch
       --bg [--name <name>]    run the task in the background (add --yes to let it change files)
       --plan                  start in plan mode (read-only tools)
       --cwd <dir>             working directory (default: current)
@@ -89,13 +97,13 @@ if (HELP) {
 const argv = process.argv.slice(2);
 const positional: string[] = [];
 const flags: Record<string, string | boolean> = {};
-const BOOL_FLAGS = new Set(['yes', 'plan', 'continue', 'fork', 'json', 'bg', 'follow']);
-const VALUE_FLAGS = ['provider', 'model', 'check', 'name', 'cwd', 'resume', 'timeout', 'header', 'env'];
+const BOOL_FLAGS = new Set(['yes', 'plan', 'continue', 'fork', 'json', 'stream-json', 'bg', 'follow']);
+const VALUE_FLAGS = ['provider', 'model', 'check', 'name', 'cwd', 'resume', 'timeout', 'header', 'env', 'allow', 'deny', 'max-turns', 'effort', 'system', 'worktree'];
 const SHORTS: Record<string, string> = {
   p: 'provider', m: 'model', y: 'yes', c: 'continue', f: 'follow',
 };
 
-const lists = { header: [] as string[], env: [] as string[] }; // may be given more than once
+const lists: Record<string, string[]> = { header: [], env: [], allow: [], deny: [] }; // may be given more than once
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -113,7 +121,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (VALUE_FLAGS.includes(name)) {
     const value = argv[++i];
     if (value === undefined && name !== 'resume') fail(`${arg} needs a value`);
-    if (name === 'header' || name === 'env') lists[name].push(value);
+    lists[name]?.push(value);
     flags[name] = value ?? true;
   } else {
     // taking it for something else could swallow the task or drop a safety option
@@ -363,12 +371,49 @@ if (flags.bg) {
 reportJob();
 
 /* ----------------------------------------------------------------- main */
-const workdir = path.resolve(typeof flags.cwd === 'string' ? (flags.cwd as string) : process.cwd());
+let workdir = path.resolve(typeof flags.cwd === 'string' ? (flags.cwd as string) : process.cwd());
 if (!fs.existsSync(workdir)) {
   console.error(red(`✖ --cwd '${workdir}' does not exist`));
   process.exit(1);
 }
+if (typeof flags.worktree === 'string') {
+  const state = new Map<string, unknown>();
+  const outcome = await enterWorktreeTool().run({ name: flags.worktree }, { workdir, sessionId: 'start', signal: new AbortController().signal, state });
+  if (!outcome.ok) fail(outcome.output);
+  workdir = String(state.get('workdirRequested'));
+}
 process.chdir(workdir);
+if (flags['max-turns'] !== undefined) {
+  if (!/^[1-9]\d*$/.test(String(flags['max-turns']))) fail('--max-turns takes a number');
+  process.env.ARDAN_MAX_TURNS = String(flags['max-turns']);
+}
+if (flags.effort !== undefined) {
+  if (!['low', 'medium', 'high'].includes(String(flags.effort))) fail('--effort takes low, medium or high');
+  process.env.ARDAN_REASONING_EFFORT = String(flags.effort);
+}
+
+/** Text piped in next to a task. A pipe that stays silent is not waited for: scripts often leave one open. */
+async function readPiped(): Promise<string | undefined> {
+  let kind: fs.Stats;
+  try {
+    kind = fs.fstatSync(0);
+  } catch {
+    return undefined;
+  }
+  if (process.stdin.isTTY || kind.isCharacterDevice()) return undefined; // a terminal or /dev/null (isFIFO is false for pipes on Windows)
+  const chunks: Buffer[] = [];
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 1500);
+    process.stdin.on('data', (chunk) => {
+      clearTimeout(timer);
+      chunks.push(chunk);
+    }).on('end', resolve).on('error', resolve);
+  });
+  process.stdin.removeAllListeners('data').pause();
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  // the end of a log matters most
+  return text.length > 100_000 ? `[only the last 100000 of ${text.length} characters]\n${text.slice(-100_000)}` : text || undefined;
+}
 
 const setup = subcommand === 'setup' && positional.length === 1;
 const prompt = positional.length && !setup ? positional.join(' ') : undefined;
@@ -397,13 +442,15 @@ const chosenModel =
   defaultModelFor(chosenProvider);
 
 let printJson: ((result: object) => void) | undefined;
-if (flags.json) {
+let onEvent: ((event: object) => void) | undefined;
+if (flags.json || flags['stream-json']) {
   if (!prompt) {
     console.error(red('✖ --json needs a task: ardan --json "<task>"'));
     process.exit(1);
   }
   const stdout = process.stdout.write.bind(process.stdout);
-  printJson = (result) => void stdout(`${JSON.stringify(result)}\n`);
+  printJson = (result) => void stdout(`${JSON.stringify(flags['stream-json'] ? { type: 'result', ...result } : result)}\n`);
+  if (flags['stream-json']) onEvent = (event) => void stdout(`${JSON.stringify(event)}\n`);
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
 }
 
@@ -434,6 +481,10 @@ void startRepl({
   oneShot: prompt,
   check: typeof flags.check === 'string' ? flags.check : undefined,
   printJson,
+  onEvent,
+  piped: prompt ? await readPiped() : undefined,
+  extraSystem: typeof flags.system === 'string' ? flags.system : undefined,
+  rules: { allow: lists.allow, deny: lists.deny },
 }).catch((error) => {
   console.error(error);
   process.exit(1);

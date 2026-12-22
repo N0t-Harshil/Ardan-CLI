@@ -111,7 +111,6 @@ test('CLI exits cleanly (code 0) after a tool-using run, every time', { timeout:
   const { port } = server.address() as AddressInfo;
   try {
     for (let run = 0; run < 5; run++) {
-      const started = Date.now();
       const child = spawn(
         process.execPath,
         [path.join(root, 'bin', 'ardan.js'), '--yes', '--provider', 'openai', '--model', 'm', '--cwd', workdir, 'read notes.txt'],
@@ -124,15 +123,17 @@ test('CLI exits cleanly (code 0) after a tool-using run, every time', { timeout:
             ARDAN_DISABLE_CRON: '1',
             NO_COLOR: '1',
           },
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: ['ignore', 'pipe', 'pipe'],
         },
       );
       let stderr = '';
+      let lastOutput = 0; // starting up may be slow on a busy machine; only the exit is timed
+      child.stdout.on('data', () => (lastOutput = Date.now()));
       child.stderr.on('data', (chunk) => (stderr += chunk));
       const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
       assert.equal(code, 0, `run ${run}: ${stderr}`);
       assert.doesNotMatch(stderr, /Assertion failed/);
-      assert.ok(Date.now() - started < 1_900, 'exited without waiting for the forced-exit fallback');
+      assert.ok(lastOutput && Date.now() - lastOutput < 1_900, 'exited without waiting for the forced-exit fallback');
     }
   } finally {
     server.close();

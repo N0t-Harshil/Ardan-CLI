@@ -220,6 +220,8 @@ const menus: Record<string, (state: MenuState) => Promise<Choice>> = {
       ['Before a tool runs', 'can block it', 'PreToolUse'],
       ['After a tool ran', 'e.g. format changed files', 'PostToolUse'],
       ['When you send a message', 'can block it', 'UserPromptSubmit'],
+      ['When Ardan finishes', 'can send it back to work', 'Stop'],
+      ['When Ardan needs you', 'a question or a finished task', 'Notification'],
       ['When a session starts', '', 'SessionStart'],
       ['When a session ends', '', 'SessionEnd'],
     ]);
@@ -263,12 +265,13 @@ const menus: Record<string, (state: MenuState) => Promise<Choice>> = {
 
   '/memory': () => pick('Project memory: ARDAN.md is read at the start of every session', [
     ['Open it in an editor', '', '/memory open'],
-    ['Add a line', 'something the model should always know here', 'add'],
+    ['Add a line for this project', 'something the model should always know here', 'add'],
+    ['Add a line for all projects', 'how you like things done', 'add-everywhere'],
     ['Let the model write it', 'it studies the project first', '/init'],
   ]).then(async (choice) => {
-    if (choice !== 'add') return choice;
+    if (choice !== 'add' && choice !== 'add-everywhere') return choice;
     const note = await ask('What should it remember?');
-    return note && `/memory add ${note}`;
+    return note && `/memory ${choice} ${note}`;
   }),
 
   '/config': ({ settings, check, planMode }) => pick('Settings', [
@@ -280,6 +283,7 @@ const menus: Record<string, (state: MenuState) => Promise<Choice>> = {
     ['Plan mode', planMode ? 'on' : 'off', `/plan ${planMode ? 'off' : 'on'}`],
     ['Check after edits', check || 'off', '/check'],
     ['Answer style', '', '/output-style'],
+    ['Sound when done or asking', settings.bell === false ? 'off' : 'on', `/config bell ${settings.bell === false ? 'on' : 'off'}`],
     ['Open the settings file', 'everything else', '/config open'],
   ], false),
 };
