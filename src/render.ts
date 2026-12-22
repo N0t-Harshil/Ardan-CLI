@@ -21,10 +21,15 @@ export const bold = (text: string) => color('1', text);
 export const red = (text: string) => color('91', text);
 export const green = (text: string) => color('92', text);
 export const yellow = (text: string) => color('93', text);
-export const cyan = (text: string) => color('96', text);
-export const magenta = (text: string) => color('95', text);
 
-export const accent = (text: string) => color('38;5;141', text);
+// Ardan's theme: sky blue, Krishna blue and charcoal, in the 256 colours every terminal has
+const SKY = '38;5;117';
+const KRISHNA = '38;5;33';
+export const accent = (text: string) => color(SKY, text);
+export const cyan = (text: string) => color(KRISHNA, text);
+export const line = (text: string) => color('38;5;240', text);
+/** Sky blue on charcoal: the chosen row and your own messages. */
+export const highlight = (text: string) => (ENABLE_COLOR ? `\x1b[48;5;236m${accent(text)}\x1b[49m` : text);
 
 /** Menus, the input box and formatted answers need a real terminal on both ends. */
 export const fullTerminal = (): boolean =>
@@ -47,7 +52,7 @@ const LOGO = [
   '██║  ██║██║  ██║██████╔╝██║  ██║██║ ╚████║',
   '╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝',
 ];
-const LOGO_COLORS = [213, 177, 141, 105, 69, 39];
+const LOGO_COLORS = [117, 117, 75, 75, 33, 33];
 
 export interface StartInfo {
   version: string;
@@ -70,16 +75,16 @@ export function printBanner(info: StartInfo, full: boolean): void {
   const center = (text: string, size: number) => ' '.repeat(Math.max(0, Math.floor((columns - size) / 2))) + text;
   const fit = (text: string) => (text.length > inner - 13 ? `…${text.slice(14 - inner)}` : text);
   const row = (label: string, value: string) =>
-    center(`${dim('│')}  ${dim(label.padEnd(10))}${fit(value)}${' '.repeat(Math.max(0, inner - 12 - fit(value).length))}${dim('│')}`, inner + 2);
+    center(`${line('│')}  ${dim(label.padEnd(10))}${fit(value)}${' '.repeat(Math.max(0, inner - 12 - fit(value).length))}${line('│')}`, inner + 2);
   console.log();
   LOGO.forEach((line, index) => console.log(center(color(`38;5;${LOGO_COLORS[index]}`, line), 42)));
   const tagline = 'the open coding agent for any model';
   console.log(`\n${center(dim(tagline), tagline.length)}\n`);
-  console.log(center(dim(`╭${'─'.repeat(inner)}╮`), inner + 2));
+  console.log(center(line(`╭${'─'.repeat(inner)}╮`), inner + 2));
   console.log(row('provider', info.provider));
   console.log(row('model', info.model));
   console.log(row('folder', info.folder));
-  console.log(center(dim(`╰${'─'.repeat(inner)}╯`), inner + 2));
+  console.log(center(line(`╰${'─'.repeat(inner)}╯`), inner + 2));
   const status = info.problem ? `⚑ ${info.problem}` : `● ready · v${info.version}`;
   console.log(center(info.problem ? yellow(status) : green(status), status.length));
 }

@@ -4,8 +4,8 @@
       <path d="M0 0L10 5L0 10z" fill="#8b949e"/>
     </marker>
     <linearGradient id="core" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2a1745"/>
-      <stop offset="1" stop-color="#1b1f3a"/>
+      <stop offset="0" stop-color="#16324f"/>
+      <stop offset="1" stop-color="#22282e"/>
     </linearGradient>
   </defs>
   <rect width="1000" height="560" rx="18" fill="#0d1117"/>
@@ -32,9 +32,9 @@
 
     <!-- agent loop core -->
     <g>
-      <rect x="290" y="170" width="420" height="200" rx="16" fill="url(#core)" stroke="#c084fc" stroke-opacity="0.7" stroke-width="1.5"/>
-      <text x="500" y="204" text-anchor="middle" font-size="19" font-weight="700" fill="#f5d0fe">Agent loop</text>
-      <g font-size="14" fill="#e9d5ff">
+      <rect x="290" y="170" width="420" height="200" rx="16" fill="url(#core)" stroke="#4aa3f0" stroke-opacity="0.7" stroke-width="1.5"/>
+      <text x="500" y="204" text-anchor="middle" font-size="19" font-weight="700" fill="#d6effa">Agent loop</text>
+      <g font-size="14" fill="#d6effa">
         <text x="330" y="238">1  stream the model's answer</text>
         <text x="330" y="264">2  collect tool calls (native or text-JSON)</text>
         <text x="330" y="290">3  check permission, run the tools</text>

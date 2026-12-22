@@ -511,7 +511,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
           : '    type your answer',
       ),
     );
-    const raw = (await readUserLine(color('96', '    > '))).trim();
+    const raw = (await readUserLine(accent('    > '))).trim();
     if (!raw) return '(no answer given)';
     if (options?.length) {
       const numbers = raw.split(',');
@@ -541,7 +541,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
           if (fullTerminal()) {
             approved = (await selectOption(['Yes, start implementing', 'No, keep planning'], { shortcuts: 'yn' })) === 0;
           } else for (let attempt = 0; attempt < 3 && !approved; attempt++) {
-            const answer = (await readUserLine(color('96', '  [y] approve / [n] keep planning > '))).trim().toLowerCase();
+            const answer = (await readUserLine(accent('  [y] approve / [n] keep planning > '))).trim().toLowerCase();
             if (answer === 'y' || answer === 'yes') {
               approved = true;
               break;
@@ -1572,7 +1572,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         rl.prompt();
       });
       rl.on('close', () => finish(null));
-      rl.question(isTTY ? color('96', promptText) : promptText, (answer) => {
+      rl.question(isTTY ? accent(promptText) : promptText, (answer) => {
         finish(answer); // before close(), whose handler finishes with null = exit
         rl.close();
       });

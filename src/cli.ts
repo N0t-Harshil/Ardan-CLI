@@ -1,7 +1,7 @@
 // Ardan CLI entry: argument parsing, subcommands, REPL bootstrap.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fullTerminal, printBanner, readUserLine, dim, cyan, green, red, magenta, bold } from './render.ts';
+import { fullTerminal, printBanner, readUserLine, dim, cyan, green, red, accent, bold } from './render.ts';
 import { startRepl } from './repl.ts';
 import { findJob, jobStatus, killJob, listJobs, logFile, reportJob, startJob, waitForJob } from './jobs.ts';
 import { pluginCommand } from './plugins/install.ts';
@@ -252,7 +252,7 @@ if (subcommand === 'providers') {
         ? ollamaReachable(getApiBase('ollama', settings) as string)
         : Boolean(findApiKey(provider, settings));
     const mark = available ? green('●') : dim('○');
-    const current = provider === chosen ? magenta('  ← default') : '';
+    const current = provider === chosen ? accent('  ← default') : '';
     console.log(`  ${mark} ${cyan(provider.padEnd(11))} ${model}${provider === 'ollama' ? ' (local, free)' : ''}${current}`);
   }
   console.log(dim(`  default picked from ~/.ardan/settings.json → ${chosen}`));

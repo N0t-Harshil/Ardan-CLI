@@ -3,12 +3,12 @@
 import readline from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import { clipboardImage, imageType } from './images.ts';
-import { accent, bold, cyan, dim, fullTerminal } from './render.ts';
+import { accent, bold, cyan, dim, fullTerminal, highlight, line as lineColor } from './render.ts';
 
 const out = process.stdout;
 const width = (): number => Math.max(20, out.columns || 80);
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text);
-const rule = (): string => dim('─'.repeat(width() - 1));
+const rule = (): string => lineColor('─'.repeat(width() - 1));
 
 /* ----------------------------------------------------------- keyboard */
 
@@ -147,7 +147,7 @@ export function promptBox(options: PromptOptions): Promise<string | null> {
         const active = first + index === selected;
         const name = clip(item.value, width() - 6).padEnd(column);
         const hint = clip((item.hint || '').replace(/\s+/g, ' '), Math.max(0, width() - 6 - name.length));
-        return active ? `  ${accent(name)} ${hint}` : `  ${dim(`${name} ${hint}`)}`;
+        return active ? `  ${highlight(`${name} ${hint}`)}` : `  ${dim(`${name} ${hint}`)}`;
       });
     };
 
@@ -398,7 +398,7 @@ export function unqueue(): void {
 }
 
 const echoPrompt = (text: string): void =>
-  void out.write(`\n${dim('❯')} ${text.split(NEWLINE_MARK).map((line) => bold(line)).join('\n  ')}\n\n`);
+  void out.write(`\n${text.split(NEWLINE_MARK).map((part, index) => highlight(`${index ? ' ' : '❯'} ${part} `)).join('\n')}\n\n`);
 
 /* ---------------------------------------------------------- pick-list */
 
@@ -430,7 +430,7 @@ function pickOne(choices: string[], { shortcuts = '', filter = false }: PickOpti
       const first = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));
       const rows = matches.slice(first, first + room).map((index, at) => {
         const text = clip(`${filter ? '' : `${index + 1}. `}${choices[index].replace(/\s+/g, ' ')}`, width() - 6);
-        return first + at === selected ? `  ${accent(`❯ ${text}`)}` : `    ${text}`;
+        return first + at === selected ? `  ${highlight(`❯ ${text} `)}` : `    ${text}`;
       });
       if (!matches.length) rows.push(dim('    nothing matches'));
       if (filter && choices.length > room) rows.unshift(`  ${search ? accent(clip(search, width() - 6)) : dim('type to search')}`);
