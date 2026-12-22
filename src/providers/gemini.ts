@@ -29,8 +29,9 @@ interface GeminiPart {
   inlineData?: { mimeType: string; data: string };
   text?: string;
   thought?: boolean;
-  functionCall?: { name: string; args?: Record<string, unknown> };
-  functionResponse?: { name: string; response?: unknown };
+  functionCall?: { id?: string; name: string; args?: Record<string, unknown> };
+  functionResponse?: { id?: string; name: string; response?: unknown };
+  thoughtSignature?: string;
 }
 
 function toContents(messages: ChatMessage[]): Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> {
@@ -40,8 +41,11 @@ function toContents(messages: ChatMessage[]): Array<{ role: 'user' | 'model'; pa
     if (msg.role === 'assistant') {
       const parts: GeminiPart[] = [];
       if (msg.content) parts.push({ text: msg.content });
-      for (const call of msg.toolCalls || []) {
-        parts.push({ functionCall: { name: call.name, args: call.args } });
+      for (const [index, call] of (msg.toolCalls || []).entries()) {
+        // Gemini 3+ rejects a step whose first call is unsigned; the fallback
+        // is Google's documented value for calls another model made
+        const signature = call.signature || (index === 0 ? 'skip_thought_signature_validator' : undefined);
+        parts.push({ functionCall: { id: call.id, name: call.name, args: call.args }, thoughtSignature: signature });
       }
       contents.push({ role: 'model', parts: parts.length ? parts : [{ text: ' ' }] });
       continue;
@@ -50,25 +54,16 @@ function toContents(messages: ChatMessage[]): Array<{ role: 'user' | 'model'; pa
       const name = messages.find(
         (m) => m.role === 'assistant' && m.toolCalls?.some((c) => c.id === msg.toolCallId),
       )?.toolCalls?.find((c) => c.id === msg.toolCallId)?.name;
-      contents.push({
-        role: 'user',
-        parts: [
-          {
-            functionResponse: {
-              name: name || 'tool',
-              response: { result: msg.content },
-            },
-          },
-        ],
-      });
+      const part = { functionResponse: { id: msg.toolCallId, name: name || 'tool', response: { result: msg.content } } };
+      // results of parallel calls belong together in one turn
+      const last = contents.at(-1);
+      if (last?.parts[0]?.functionResponse) last.parts.push(part);
+      else contents.push({ role: 'user', parts: [part] });
       continue;
     }
     const images = loadImages(msg.images).map((image) => ({ inlineData: { mimeType: image.type, data: image.data } }));
     contents.push({ role: 'user', parts: [{ text: msg.content }, ...images] });
   }
-  // Gemini requires functionResponse parts to be merged into one user turn
-  // per responding assistant functionCall sequence; consecutive user tool
-  // responses are fine as separate user turns for v1beta streaming.
   return contents;
 }
 
@@ -103,11 +98,11 @@ export class GeminiProvider implements Provider {
 
     const body: Record<string, unknown> = {
       contents: toContents(messages),
-      generationConfig: { temperature: 0.2, maxOutputTokens: this.maxTokens },
+      generationConfig: { maxOutputTokens: this.maxTokens },
     };
     if (this.maxThinkingTokens) {
       (body.generationConfig as Record<string, unknown>).thinkingConfig = {
-        thinkingBudget: this.maxThinkingTokens,
+        ...(/gemini-2/.test(this.model) ? { thinkingBudget: this.maxThinkingTokens } : {}), // newer models take levels
         includeThoughts: true,
       };
     }
@@ -170,9 +165,10 @@ export class GeminiProvider implements Provider {
         if (part.text) events.push({ type: part.thought ? 'thinking' : 'text', text: part.text });
         if (part.functionCall) {
           const call: ToolCall = {
-            id: `call_${part.functionCall.name}`,
+            id: part.functionCall.id || `call_${part.functionCall.name}`,
             name: part.functionCall.name,
             args: part.functionCall.args || {},
+            signature: part.thoughtSignature,
           };
           events.push({ type: 'tool_call', call });
         }

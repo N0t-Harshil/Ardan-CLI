@@ -13,6 +13,6 @@ test('provider aliases resolve', () => {
 
 test('default models per provider', () => {
   assert.equal(defaultModelFor('ollama'), 'qwen2.5-coder:14b');
-  assert.equal(defaultModelFor('anthropic'), 'claude-sonnet-4-5');
-  assert.equal(defaultModelFor('openai'), 'gpt-4.1');
+  assert.equal(defaultModelFor('anthropic'), 'claude-sonnet-5-6');
+  assert.equal(defaultModelFor('openai'), 'gpt-6.2-sol');
 });

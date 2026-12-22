@@ -4,6 +4,8 @@ export interface ToolCall {
   readonly id: string;
   readonly name: string;
   readonly args: Record<string, unknown>;
+  /** Gemini's proof of the reasoning behind the call; sent back unchanged. */
+  readonly signature?: string;
 }
 
 /** Provider-neutral message. */
@@ -96,20 +98,31 @@ export class ProviderError extends Error {
 /** Permission answers. */
 export type PermissionAnswer = 'allow' | 'always' | 'deny';
 
+/** A program Ardan starts, or the address of a server on the web. */
+export interface McpServerConfig {
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  /** Sent with every request; ${NAME} is replaced from the environment. */
+  headers?: Record<string, string>;
+}
+
 export interface Settings {
   defaultProvider: string;
   model?: string;
   /** ask | acceptEdits | bypass */
   permissions: 'ask' | 'acceptEdits' | 'bypass';
   maxTurns: number;
-  maxTokens: number;
+  /** Longest answer; unset = 16000 for models that reason, 8192 otherwise. */
+  maxTokens?: number;
   providers?: Record<
     string,
     { type: 'openai' | 'local'; apiBase?: string; apiKey?: string; model?: string }
   >;
   mcpServers?: Record<
     string,
-    { command: string; args?: string[]; env?: Record<string, string> }
+    McpServerConfig
   >;
   hooks?: Record<string, Array<{ matcher?: string; command: string; timeout?: number }>>;
   /** OpenAI-compatible reasoning_effort passthrough (e.g. "low"/"medium"/"high"). */

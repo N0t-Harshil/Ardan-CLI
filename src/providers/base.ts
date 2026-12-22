@@ -5,15 +5,16 @@ export interface ProviderMeta {
   model: string;
 }
 
+/** Every provider with its default model. Checked against their docs on 2026-12-22. */
 export const PROVIDER_META: Record<string, string> = {
-  ollama: 'qwen2.5-coder:14b (local, free)',
-  anthropic: 'claude-sonnet-4-5',
-  gemini: 'gemini-2.5-flash',
-  openai: 'gpt-4.1',
-  groq: 'llama-3.3-70b-versatile',
-  mistral: 'codestral-latest',
+  ollama: 'qwen2.5-coder:14b',
+  anthropic: 'claude-sonnet-5-6',
+  gemini: 'gemini-3.8-flash',
+  openai: 'gpt-6.2-sol',
+  groq: 'openai/gpt-oss-120b',
+  mistral: 'mistral-medium-latest',
   openrouter: 'deepseek/deepseek-chat',
-  deepseek: 'deepseek-chat',
+  deepseek: 'deepseek-flash',
 };
 
 export const DEFAULTS = {

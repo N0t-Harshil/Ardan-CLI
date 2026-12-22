@@ -3,7 +3,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { configDir } from './config.ts';
+import { configDir } from './session.ts';
 
 const MAX_BYTES = 5 * 1024 * 1024; // the lowest limit among the providers
 

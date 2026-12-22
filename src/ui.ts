@@ -67,7 +67,7 @@ type Editor = readline.Interface & {
 };
 
 // the line editor works on one line; line breaks are shown as this sign until sent
-const NEWLINE = '⏎ ';
+export const NEWLINE = '⏎ ';
 const NEWLINE_MARK = /⏎ ?/g;
 const SHORTCUTS = [
   ['/  commands', '@  attach a file or image', '!  run a shell command'],
@@ -405,29 +405,45 @@ const echoPrompt = (text: string): void =>
 /** Keys typed before the question was readable must not answer it. */
 const IGNORE_KEYS_MS = 250;
 
-/** Arrow keys, number or a shortcut letter; null when cancelled. Needs a terminal. */
-export const selectOption = (choices: string[], shortcuts = ''): Promise<number | null> =>
-  withKeyboard(() => pickOne(choices, shortcuts));
+interface PickOptions {
+  /** One letter per choice. */
+  shortcuts?: string;
+  /** Typing narrows the list down instead of choosing by number. */
+  filter?: boolean;
+}
 
-function pickOne(choices: string[], shortcuts: string): Promise<number | null> {
+/** Arrow keys, number or a shortcut letter; null when cancelled. Needs a terminal. */
+export const selectOption = (choices: string[], options: PickOptions = {}): Promise<number | null> =>
+  withKeyboard(() => pickOne(choices, options));
+
+function pickOne(choices: string[], { shortcuts = '', filter = false }: PickOptions): Promise<number | null> {
   return new Promise((resolve) => {
     const input = process.stdin;
     const shownAt = Date.now();
-    let selected = 0;
-    const lines = (): string =>
-      choices
-        .map((choice, index) => {
-          const text = clip(`${index + 1}. ${choice.replace(/\s+/g, ' ')}`, width() - 6);
-          return `\r\x1b[2K  ${index === selected ? accent(`❯ ${text}`) : `  ${text}`}\n`;
-        })
-        .join('') + `\r\x1b[2K${dim('  ↑↓ enter to choose · esc to cancel')}`;
-    const up = `\x1b[${choices.length}A`;
+    let selected = 0; // position in `matches`
+    let search = '';
+    let matches = choices.map((_, index) => index);
+    let height = 0; // rows above the cursor
 
+    const draw = (): void => {
+      const room = Math.max(3, Math.min(10, (out.rows || 24) - 6));
+      const first = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));
+      const rows = matches.slice(first, first + room).map((index, at) => {
+        const text = clip(`${filter ? '' : `${index + 1}. `}${choices[index].replace(/\s+/g, ' ')}`, width() - 6);
+        return first + at === selected ? `  ${accent(`❯ ${text}`)}` : `    ${text}`;
+      });
+      if (!matches.length) rows.push(dim('    nothing matches'));
+      if (filter && choices.length > room) rows.unshift(`  ${search ? accent(clip(search, width() - 6)) : dim('type to search')}`);
+      const count = matches.length > room ? `${selected + 1}/${matches.length} · ` : '';
+      rows.push(dim(clip(`  ${count}↑↓ enter to choose · esc to cancel`, width() - 1)));
+      out.write(`${height ? `\x1b[${height}A` : ''}\r\x1b[J${rows.join('\n')}`);
+      height = rows.length - 1;
+    };
     const finish = (value: number | null): void => {
       input.removeListener('keypress', onKey);
       input.removeListener('end', onEnd);
       releaseKeyboard();
-      out.write(`${up}\r\x1b[J\x1b[?25h  ${dim(value === null ? '✖ cancelled' : `❯ ${clip(choices[value], width() - 6)}`)}\n`);
+      out.write(`${height ? `\x1b[${height}A` : ''}\r\x1b[J\x1b[?25h  ${dim(value === null ? '✖ cancelled' : `❯ ${clip(choices[value], width() - 6)}`)}\n`);
       resolve(value);
     };
     const onEnd = (): void => finish(null);
@@ -439,11 +455,22 @@ function pickOne(choices: string[], shortcuts: string): Promise<number | null> {
       }
       if (Date.now() - shownAt < IGNORE_KEYS_MS) return;
       if (key.name === 'escape') return finish(null);
-      if (key.name === 'return' || key.name === 'enter') return finish(selected);
-      if (key.name === 'up' || key.name === 'down') {
-        selected = (selected + (key.name === 'up' ? choices.length - 1 : 1)) % choices.length;
-        out.write(`${up}${lines()}`);
+      if (key.name === 'return' || key.name === 'enter') {
+        if (matches.length) finish(matches[selected]);
         return;
+      }
+      if (key.name === 'up' || key.name === 'down') {
+        selected = (selected + (key.name === 'up' ? matches.length - 1 : 1)) % Math.max(1, matches.length);
+        return draw();
+      }
+      if (filter) {
+        if (key.name === 'backspace') search = search.slice(0, -1);
+        else if (text && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(text)) search += text;
+        else return;
+        const words = search.toLowerCase().split(/\s+/);
+        matches = choices.flatMap((choice, index) => (words.every((word) => choice.toLowerCase().includes(word)) ? [index] : []));
+        selected = 0;
+        return draw();
       }
       const typed = (text || '').toLowerCase();
       const picked = /^[1-9]$/.test(typed) ? Number(typed) - 1 : typed ? shortcuts.indexOf(typed) : -1;
@@ -452,9 +479,37 @@ function pickOne(choices: string[], shortcuts: string): Promise<number | null> {
     claimKeyboard();
     input.on('keypress', onKey);
     input.on('end', onEnd);
-    out.write(`\x1b[?25l${lines()}`);
+    out.write('\x1b[?25l');
+    draw();
   });
 }
+
+/** One line that is not shown while typed; null when cancelled. Needs a terminal. */
+export const readSecret = (question: string): Promise<string | null> => withKeyboard(() => new Promise((resolve) => {
+  const input = process.stdin;
+  let value = '';
+  const finish = (result: string | null): void => {
+    input.removeListener('keypress', onKey);
+    input.removeListener('end', onEnd);
+    releaseKeyboard();
+    out.write('\n');
+    resolve(result);
+  };
+  const onEnd = (): void => finish(null);
+  const onKey = (text: string | undefined, key: readline.Key): void => {
+    if (key.name === 'escape' || (key.ctrl && key.name === 'c')) return finish(null);
+    if (key.name === 'return' || key.name === 'enter') return finish(value);
+    if (key.name === 'backspace') value = value.slice(0, -1);
+    else if (key.ctrl && key.name === 'u') value = '';
+    else if (text && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(text)) value += text;
+    // a few dots show that something arrived, without giving the length away
+    out.write(`\r\x1b[2K${question}${dim('•'.repeat(Math.min(12, value.length)))}`);
+  };
+  claimKeyboard();
+  input.on('keypress', onKey);
+  input.on('end', onEnd);
+  out.write(question);
+}));
 
 /* ----------------------------------------------------------- markdown */
 

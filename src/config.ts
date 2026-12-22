@@ -7,6 +7,7 @@ import { OllamaProvider } from './providers/ollama.ts';
 import { AnthropicProvider } from './providers/anthropic.ts';
 import { GeminiProvider } from './providers/gemini.ts';
 import { OpenAICompatProvider } from './providers/openai.ts';
+import { OpenAIResponsesProvider } from './providers/responses.ts';
 import { buildFailover } from './providers/index.ts';
 import {
   DEFAULTS,
@@ -48,7 +49,7 @@ export function loadSettings(): Settings {
       stored.permissions ||
       'ask',
     maxTurns: Number(process.env.ARDAN_MAX_TURNS || stored.maxTurns || 30),
-    maxTokens: Number(stored.maxTokens ?? 8192),
+    maxTokens: Number(stored.maxTokens) || undefined,
     providers: stored.providers || {},
     mcpServers: stored.mcpServers || {},
     hooks: stored.hooks || {},
@@ -143,23 +144,10 @@ function providerDefaultBase(name: string): string | undefined {
   return BASE_URLS[name];
 }
 
-export const defaultModels = PROVIDER_META;
-
-const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
-  ollama: 'qwen2.5-coder:14b',
-  anthropic: 'claude-sonnet-4-5',
-  gemini: 'gemini-2.5-flash',
-  openai: 'gpt-4.1',
-  groq: 'llama-3.3-70b-versatile',
-  mistral: 'codestral-latest',
-  openrouter: 'deepseek/deepseek-chat',
-  deepseek: 'deepseek-chat',
-};
-
 export function defaultModelFor(provider: string): string {
   const env = process.env['ARDAN_MODEL'];
   if (env) return env;
-  return PROVIDER_DEFAULT_MODELS[provider] || 'gpt-4.1';
+  return PROVIDER_META[provider] || '';
 }
 
 /* ----------------------------------------------------------- constructing */
@@ -172,15 +160,18 @@ export function createProvider(
   const name = resolveProviderName(providerName);
   const model = modelOverride || settings.providers?.[name]?.model || defaultModelFor(name);
   const meta = { name, model };
+  // reasoning counts towards the limit, so these need more room
+  const maxTokens = settings.maxTokens || (['anthropic', 'openai', 'gemini', 'deepseek'].includes(name) ? 16_000 : undefined);
 
   if (name === 'ollama') {
-    return new OllamaProvider(meta, getApiBase(name, settings) as string, settings.maxTokens);
+    return new OllamaProvider(meta, getApiBase(name, settings) as string, maxTokens);
   }
   if (name === 'anthropic') {
     const key = findApiKey(name, settings);
     if (!key) throw new Error(`ANTHROPIC_API_KEY is not set. Export it or save with: ardan keys set anthropic`);
     return new AnthropicProvider(meta, key, getApiBase(name, settings), {
-      maxTokens: settings.maxTokens,
+      maxTokens,
+      reasoningEffort: settings.reasoningEffort,
       alwaysThinking: settings.alwaysThinking,
       maxThinkingTokens: settings.maxThinkingTokens,
     });
@@ -189,7 +180,7 @@ export function createProvider(
     const key = findApiKey(name, settings);
     if (!key) throw new Error(`GEMINI_API_KEY is not set. Export it or save with: ardan keys set gemini`);
     return new GeminiProvider(meta, key, {
-      maxTokens: settings.maxTokens,
+      maxTokens,
       maxThinkingTokens: settings.alwaysThinking ? settings.maxThinkingTokens : undefined,
     });
   }
@@ -207,13 +198,14 @@ export function createProvider(
     headers['HTTP-Referer'] = 'https://github.com/ardan-cli';
     headers['X-Title'] = 'Ardan';
   }
-  return new OpenAICompatProvider(
+  const Adapter = base?.startsWith('https://api.openai.com/') ? OpenAIResponsesProvider : OpenAICompatProvider;
+  return new Adapter(
     meta,
     base as string,
     key as string,
     headers,
     settings.reasoningEffort,
-    settings.maxTokens,
+    maxTokens,
   );
 }
 
@@ -235,7 +227,7 @@ export function createSessionProvider(name: string, model: string | undefined, s
   const fallbacks = failoverChain(settings, primary)
     .slice(1)
     .filter((candidate) => candidate === 'ollama' || findApiKey(candidate, settings))
-    .map((candidate) => createProvider(candidate, settings.providers?.[candidate]?.model || PROVIDER_DEFAULT_MODELS[candidate], settings));
+    .map((candidate) => createProvider(candidate, settings.providers?.[candidate]?.model || PROVIDER_META[candidate], settings));
   return buildFailover(provider, fallbacks);
 }
 
@@ -246,6 +238,25 @@ export function failoverChain(settings: Settings, primary: string): string[] {
     if (!chain.includes(candidate)) chain.push(candidate);
   }
   return chain;
+}
+
+/** Models Ollama can answer with right now, or undefined when it is not running. */
+export async function installedOllamaModels(settings: Settings): Promise<string[] | undefined> {
+  try {
+    const response = await fetch(`${getApiBase('ollama', settings)}/api/tags`, { signal: AbortSignal.timeout(2000) });
+    const names = ((await response.json())?.models || []).map((model: { name?: string }) => String(model.name || ''));
+    return names.filter((name: string) => name && !/embed/.test(name));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The default is only a wish: use a model that is installed, a coding one if possible. */
+export async function ollamaModel(settings: Settings): Promise<string> {
+  const wanted = settings.providers?.ollama?.model || defaultModelFor('ollama');
+  const installed = (await installedOllamaModels(settings)) || [];
+  const has = (name: string) => installed.includes(name) || installed.includes(`${name}:latest`);
+  return has(wanted) ? wanted : installed.find((name) => /cod(e|er)/.test(name)) || installed[0] || wanted;
 }
 
 /** Probe ollama without throwing. */

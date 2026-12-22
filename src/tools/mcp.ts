@@ -1,18 +1,17 @@
-// Minimal MCP stdio client (JSON-RPC 2.0) with initialize handshake.
+// Minimal MCP client (JSON-RPC 2.0): programs over stdio, web servers over Streamable HTTP.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ProviderError } from '../types.ts';
-import type { ToolContext, ToolDef, ToolOutcome } from '../types.ts';
+import { streamSse } from '../providers/sse.ts';
+import type { McpServerConfig, ToolContext, ToolDef, ToolOutcome } from '../types.ts';
 
 const HANDSHAKE = {
-  jsonrpc: '2.0',
-  id: 0,
-  method: 'initialize',
-  params: {
-    protocolVersion: '2024-11-05',
-    capabilities: {},
-    clientInfo: { name: 'ardan', version: '0.6.0' },
-  },
+  protocolVersion: '2025-11-25',
+  capabilities: {},
+  clientInfo: { name: 'ardan', version: '0.6.0' },
 };
+/** `npx` may have to download the server first. */
+const START_TIMEOUT = 60_000;
+const CALL_TIMEOUT = 600_000;
 
 export class McpServer {
   private proc?: ChildProcessWithoutNullStreams;
@@ -20,38 +19,70 @@ export class McpServer {
   private buffer = '';
   private readonly pending = new Map<number, (message: any | null) => void>();
   readonly serverName: string;
-  private readonly command: string;
-  private readonly args: string[];
-  private readonly env: Record<string, string>;
+  private readonly config: McpServerConfig;
+  /** Web servers: what `initialize` answered, repeated on every request. */
+  private session: Record<string, string> = {};
+  private lastError = '';
 
-  constructor(
-    serverName: string,
-    command: string,
-    args: string[],
-    env: Record<string, string> = {},
-  ) {
+  constructor(serverName: string, config: McpServerConfig) {
     this.serverName = serverName;
-    this.command = command;
-    this.args = args;
-    this.env = env;
+    this.config = config;
   }
 
   async connect(): Promise<McpToolInfo[]> {
+    if (this.config.url) this.checkUrl(this.config.url);
+    else this.start();
+    await this.initialize();
+    const tools: McpToolInfo[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.request('tools/list', cursor ? { cursor } : {}, START_TIMEOUT);
+      if (!page || page.error) throw this.failure(page?.error?.message || 'did not list its tools');
+      tools.push(...(page.result?.tools || []));
+      cursor = page.result?.nextCursor;
+    } while (cursor && tools.length < 1000);
+    return tools;
+  }
+
+  private failure(fallback: string): ProviderError {
+    return new ProviderError(`MCP '${this.serverName}': ${this.lastError || fallback}`, 'mcp');
+  }
+
+  private async initialize(): Promise<void> {
+    this.session = {};
+    const init = await this.request('initialize', HANDSHAKE, START_TIMEOUT);
+    if (!init || init.error) {
+      const error = this.failure(init?.error?.message || 'did not respond to initialize');
+      this.stop();
+      throw error;
+    }
+    if (init.result?.protocolVersion) this.session['MCP-Protocol-Version'] = init.result.protocolVersion;
+    await this.notify('notifications/initialized');
+  }
+
+  /** Headers carry tokens, so they only travel encrypted or within this machine. */
+  private checkUrl(address: string): void {
+    const { protocol, hostname } = new URL(address);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+    if (protocol !== 'https:' && !(protocol === 'http:' && local)) throw this.failure('the address must start with https://');
+  }
+
+  private start(): void {
+    const { command = '', args = [], env } = this.config;
     // On Windows `npx`, `uvx` etc. are .cmd shims that spawn() cannot run
     // without a shell; quote each part so paths with spaces survive.
     const options = {
       stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...this.env },
+      env: { ...process.env, ...env },
       windowsHide: true,
     };
     const quote = (part: string) => (/[\s"]/.test(part) ? `"${part.replace(/"/g, '\\"')}"` : part);
     const proc = process.platform === 'win32'
-      ? spawn([this.command, ...this.args].map(quote).join(' '), { ...options, shell: true })
-      : spawn(this.command, this.args, options);
+      ? spawn([command, ...args].map(quote).join(' '), { ...options, shell: true })
+      : spawn(command, args, options);
     this.proc = proc;
-    let spawnError: Error | undefined;
     proc.on('error', (error) => {
-      spawnError = error;
+      this.lastError = error.message;
       this.failAll();
     });
     proc.on('exit', () => this.failAll());
@@ -59,19 +90,13 @@ export class McpServer {
     proc.stderr.resume(); // drain logs so the server never blocks on a full pipe
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk: string) => this.onData(chunk));
-
-    const init = await this.request(HANDSHAKE.method, HANDSHAKE.params);
-    if (!init || init.error) {
-      this.stop();
-      const why = spawnError?.message || init?.error?.message || 'did not respond to initialize';
-      throw new ProviderError(`MCP '${this.serverName}': ${why}`, 'mcp');
-    }
-    this.notify('notifications/initialized');
-    const tools = await this.request('tools/list', {});
-    return (tools?.result?.tools as McpToolInfo[]) || [];
   }
 
   stop(): void {
+    if (this.config.url && this.session['MCP-Session-Id']) {
+      void this.post({ jsonrpc: '2.0' }, 1_000, 'DELETE').catch(() => undefined);
+      this.session = {};
+    }
     try {
       this.proc?.kill();
     } catch {
@@ -120,8 +145,9 @@ export class McpServer {
   async request(
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 15_000,
+    timeoutMs = 30_000,
   ): Promise<any | null> {
+    if (this.config.url) return this.requestHttp(method, params, timeoutMs);
     const proc = this.proc;
     if (!proc) return null;
     const id = this.nextId++;
@@ -144,18 +170,64 @@ export class McpServer {
     });
   }
 
-  private notify(method: string): void {
+  private async post(message: object, timeoutMs: number, method = 'POST'): Promise<Response> {
+    const custom = Object.entries(this.config.headers || {}).map(([name, value]) => [
+      name, value.replace(/\$\{(\w+)\}/g, (_, variable) => process.env[variable] || ''),
+    ]);
+    return await fetch(this.config.url!, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        ...Object.fromEntries(custom),
+        ...this.session,
+      },
+      body: method === 'POST' ? JSON.stringify(message) : undefined,
+      redirect: 'error', // a redirect would carry the headers to another address
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+
+  private async requestHttp(method: string, params: Record<string, unknown>, timeoutMs: number, retried = false): Promise<any | null> {
+    const id = this.nextId++;
     try {
-      this.proc?.stdin?.write(
-        JSON.stringify({ jsonrpc: '2.0', method, params: {} }) + '\n',
-      );
+      const response = await this.post({ jsonrpc: '2.0', id, method, params }, timeoutMs);
+      if (response.status === 404 && this.session['MCP-Session-Id'] && !retried) {
+        await response.body?.cancel();
+        await this.initialize(); // the server dropped the session
+        return await this.requestHttp(method, params, timeoutMs, true);
+      }
+      if (!response.ok || !response.body) {
+        const detail = (await response.text()).replace(/\s+/g, ' ').slice(0, 200);
+        const hint = response.status === 401 || response.status === 403 ? ' (it needs a token: ardan mcp add <name> <url> --header "Authorization: Bearer ...")' : '';
+        return { error: { message: `HTTP ${response.status}${hint} ${detail}`.trim() } };
+      }
+      const session = response.headers.get('mcp-session-id');
+      if (method === 'initialize' && session) this.session['MCP-Session-Id'] = session;
+      if (!response.headers.get('content-type')?.includes('text/event-stream')) return await response.json();
+      for await (const payload of streamSse(response.body)) {
+        const message = payload ? JSON.parse(payload) : undefined;
+        if (message?.id === id && !message.method) return message;
+      }
+      return { error: { message: 'the connection closed without an answer' } };
+    } catch (error) {
+      const { message, cause } = error as Error & { cause?: Error };
+      return { error: { message: cause?.message || message } };
+    }
+  }
+
+  private async notify(method: string): Promise<void> {
+    const message = { jsonrpc: '2.0', method, params: {} };
+    try {
+      if (this.config.url) await (await this.post(message, 10_000)).body?.cancel();
+      else this.proc?.stdin?.write(`${JSON.stringify(message)}\n`);
     } catch {
-      /* ignore */
+      /* the next request reports what is wrong */
     }
   }
 
   async callTool(name: string, args: Record<string, unknown>): Promise<ToolOutcome> {
-    const response = await this.request('tools/call', { name, arguments: args });
+    const response = await this.request('tools/call', { name, arguments: args }, CALL_TIMEOUT);
     if (!response) return { ok: false, output: `MCP '${this.serverName}' disconnected or timed out` };
     if (response.error) return { ok: false, output: response.error.message || 'MCP error' };
     const content = response.result?.content || [];
@@ -164,28 +236,32 @@ export class McpServer {
       .map((part: any) => part.text)
       .join('\n');
     const isError = Boolean(response.result?.isError);
-    return { ok: !isError && text.length > 0, output: text.slice(0, 10_000) || '(empty result)' };
+    const others = content.filter((part: any) => part.type !== 'text').map((part: any) => part.type);
+    const output = [text, others.length ? `[not shown: ${others.join(', ')}]` : ''].filter(Boolean).join('\n');
+    return { ok: !isError, output: output || '(empty result)' };
   }
 }
 
 export interface McpToolInfo {
   name: string;
   description?: string;
-  inputSchema?: { type: 'object'; properties?: Record<string, unknown>; required?: string[] };
+  inputSchema?: { type: 'object'; $defs?: unknown; properties?: Record<string, unknown>; required?: string[] };
 }
 
 export function mcpToolDefs(
   server: McpServer,
   infos: McpToolInfo[],
 ): ToolDef[] {
-  return infos.slice(0, 40).map((info) => {
-    const qualified = `mcp__${server.serverName}__${info.name}`;
+  return infos.map((info) => {
+    // the model APIs accept only these characters, and 64 of them
+    const qualified = `mcp__${server.serverName}__${info.name}`.replace(/[^\w-]/g, '_').slice(0, 64);
     const tool: ToolDef = {
       name: qualified,
       description: `${info.description || 'MCP tool'} (from server: ${server.serverName})`,
       permission: 'mcp',
       parameters: {
         type: 'object',
+        ...(info.inputSchema?.$defs ? { $defs: info.inputSchema.$defs } : {}), // properties refer to them
         properties: info.inputSchema?.properties || {},
         required: info.inputSchema?.required || [],
       },

@@ -33,7 +33,7 @@ function buildContentBlocks(
   for (const [index, msg] of messages.entries()) {
     if (msg.role === 'system') continue;
     if (msg.role === 'assistant') {
-      const blocks: ContentBlock[] = index > lastPrompt ? [...((msg.thinking || []) as ContentBlock[])] : [];
+      const blocks: ContentBlock[] = index > lastPrompt ? ((msg.thinking || []) as ContentBlock[]).filter((block) => /thinking$/.test(block.type)) : [];
       if (msg.content) blocks.push({ type: 'text', text: msg.content });
       for (const call of msg.toolCalls || []) {
         blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.args });
@@ -79,17 +79,19 @@ export class AnthropicProvider implements Provider {
   private readonly maxTokens: number;
   private readonly alwaysThinking: boolean;
   private readonly maxThinkingTokens: number;
+  private readonly reasoningEffort?: string;
 
   constructor(
     meta: ProviderMeta,
     apiKey: string,
     baseUrlOverride?: string,
-    options?: { maxTokens?: number; alwaysThinking?: boolean; maxThinkingTokens?: number },
+    options?: { maxTokens?: number; alwaysThinking?: boolean; maxThinkingTokens?: number; reasoningEffort?: string },
   ) {
     this.apiKey = apiKey;
     this.baseUrlOverride = baseUrlOverride;
     this.model = meta.model;
     this.maxTokens = options?.maxTokens || 8192;
+    this.reasoningEffort = options?.reasoningEffort;
     this.alwaysThinking = Boolean(options?.alwaysThinking);
     this.maxThinkingTokens = Math.max(1024, Math.min(options?.maxThinkingTokens || 4096, this.maxTokens - 1024));
   }
@@ -123,6 +125,12 @@ export class AnthropicProvider implements Provider {
       body.thinking = usesThinkingBudget(this.model)
         ? { type: 'enabled', budget_tokens: this.maxThinkingTokens }
         : { type: 'adaptive', display: 'summarized' };
+    }
+    if (this.reasoningEffort && !usesThinkingBudget(this.model)) body.output_config = { effort: this.reasoningEffort };
+    // a tool loop sends the whole conversation every step; cached input costs a tenth.
+    // Other servers that speak this protocol may not know the field.
+    if (!this.baseUrlOverride || /\banthropic\.com$/.test(new URL(this.baseUrlOverride).hostname)) {
+      body.cache_control = { type: 'ephemeral' };
     }
     if (system) body.system = system;
     if (tools.length) {

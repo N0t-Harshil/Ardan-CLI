@@ -18,7 +18,9 @@ import {
   red,
   yellow,
 } from './render.ts';
-import { aroundPrompt, listenDuringTurn, nextQueued, promptBox, unqueue, selectOption, type Suggestion } from './ui.ts';
+import { NEWLINE, aroundPrompt, listenDuringTurn, nextQueued, promptBox, unqueue, selectOption, type Suggestion } from './ui.ts';
+import { pickModel, pickProvider, pickSession, saveChoice } from './setup.ts';
+import { walk } from './tools/globgrep.ts';
 import { imageTooLarge, imageType } from './images.ts';
 import { checkRules, previewCall } from './permissions.ts';
 import { NUM_CTX } from './providers/ollama.ts';
@@ -55,7 +57,7 @@ import {
   runHook,
 } from './plugins/hooks.ts';
 import { execSync, spawn } from 'node:child_process';
-import { autoPickProvider, createSessionProvider, loadSettings, settingsPath, updateSettings } from './config.ts';
+import { autoPickProvider, createSessionProvider, loadSettings, ollamaModel, settingsPath, updateSettings } from './config.ts';
 import { resolveProviderName } from './providers/base.ts';
 import os from 'node:os';
 import { SessionStore, type SessionMeta } from './session.ts';
@@ -72,15 +74,15 @@ import type {
 /** Built-in commands, most used first: the order of the / menu. */
 const COMMAND_HINTS: Record<string, string> = {
   '/help': 'all commands and tips',
-  '/model': 'switch model, or list what is available',
-  '/provider': 'switch provider',
+  '/model': 'pick another model',
+  '/provider': 'pick another AI provider or add a key',
   '/plan': 'research only until you approve a plan',
   '/check': 'run a command after edits, e.g. /check npm test',
   '/diff': 'what changed in this project',
   '/rewind': 'go back to an earlier message',
   '/compact': 'summarize older messages to free context',
   '/clear': 'start with an empty conversation',
-  '/resume': 'continue an old session',
+  '/resume': 'pick an earlier session to continue',
   '/sessions': 'list or delete saved sessions',
   '/cost': 'tokens used in this session',
   '/context': 'what fills the context window',
@@ -90,6 +92,7 @@ const COMMAND_HINTS: Record<string, string> = {
   '/agents': 'installed sub-agents',
   '/init': 'write an ARDAN.md for this project',
   '/memory': 'project memory',
+  '/commit': 'commit your changes with a good message',
   '/review': 'review the current diff',
   '/security-review': 'look for security problems in the diff',
   '/goal': 'keep a goal in view on every turn',
@@ -113,20 +116,43 @@ const COMMAND_HINTS: Record<string, string> = {
   '/quit': 'same as /exit',
 };
 
-/** Files and folders that complete an @mention. */
-function fileMentions(typed: string, workdir: string): string[] {
+let projectFiles = { root: '', at: 0, files: [] as string[] };
+function filesBelow(root: string): string[] {
+  if (projectFiles.root !== root || Date.now() - projectFiles.at > 15_000) {
+    const files: string[] = [];
+    walk(root, (file) => files.push(path.relative(root, file).replace(/\\/g, '/')));
+    projectFiles = { root, at: Date.now(), files };
+  }
+  return projectFiles.files;
+}
+
+/** Completions for an @mention: the folder being typed, then files anywhere whose name or path matches. */
+export function fileMentions(typed: string, workdir: string): string[] {
   const fragment = typed.replace(/\\/g, '/');
   const folder = fragment.slice(0, fragment.lastIndexOf('/') + 1);
   const base = fragment.slice(folder.length).toLowerCase();
+  let here: string[] = [];
   try {
-    return fs
+    here = fs
       .readdirSync(path.resolve(workdir, folder || '.'), { withFileTypes: true })
       .filter((entry) => entry.name.toLowerCase().startsWith(base) && (base || !entry.name.startsWith('.')))
-      .slice(0, 50)
-      .map((entry) => `@${folder}${entry.name}${entry.isDirectory() ? '/' : ''}`);
+      .map((entry) => `${folder}${entry.name}${entry.isDirectory() ? '/' : ''}`);
   } catch {
-    return [];
+    /* not a folder: search */
   }
+  const wanted = fragment.toLowerCase();
+  const rank = (file: string): number => {
+    const lower = file.toLowerCase();
+    const name = lower.slice(lower.lastIndexOf('/') + 1);
+    return name.startsWith(wanted) ? 0 : name.includes(wanted) ? 1 : lower.includes(wanted) ? 2 : 3;
+  };
+  const elsewhere = wanted.length < 2 ? [] : filesBelow(workdir)
+    .map((file) => ({ file, rank: rank(file) }))
+    .filter((entry) => entry.rank < 3)
+    .sort((a, b) => a.rank - b.rank || a.file.length - b.file.length)
+    .map((entry) => entry.file);
+  return [...new Set([...here, ...elsewhere])].slice(0, 50).flatMap((file) =>
+    /^[\w.\-/]+$/.test(file) ? [`@${file}`] : file.endsWith('/') ? [] : [`@"${file}"`]);
 }
 
 export interface ReplOptions {
@@ -168,8 +194,8 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   let activeWorkdir = workdir;
 
   /* ------------------------------------------------------------- MCP */
-  for (const [name, config] of Object.entries(settings.mcpServers || {})) {
-    const server = new McpServer(name, config.command, config.args || [], config.env);
+  await Promise.all(Object.entries(settings.mcpServers || {}).map(async ([name, config]) => {
+    const server = new McpServer(name, config);
     try {
       const infos = await server.connect();
       mcpTools.push(...mcpToolDefs(server, infos));
@@ -179,7 +205,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       console.error(dim(`  ✖ MCP '${name}' failed: ${(error as Error).message}`));
       server.stop();
     }
-  }
+  }));
 
   /* -------------------------------------- plugins: commands/agents/skills */
   const plugins: {
@@ -513,7 +539,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
           console.log(yellow('\n  ◇ plan ready — approve implementation?'));
           let approved = false;
           if (fullTerminal()) {
-            approved = (await selectOption(['Yes, start implementing', 'No, keep planning'], 'yn')) === 0;
+            approved = (await selectOption(['Yes, start implementing', 'No, keep planning'], { shortcuts: 'yn' })) === 0;
           } else for (let attempt = 0; attempt < 3 && !approved; attempt++) {
             const answer = (await readUserLine(color('96', '  [y] approve / [n] keep planning > '))).trim().toLowerCase();
             if (answer === 'y' || answer === 'yes') {
@@ -777,11 +803,11 @@ export async function startRepl(options: ReplOptions): Promise<void> {
   const SLASH_HELP = [
     `${color('1', 'Slash commands')}`,
     `  /plan [on|off]     toggle plan mode (EnterPlanMode/ExitPlanMode work too)`,
-    `  /model <name>      switch model (no arg: list models)`,
-    `  /provider <name>   switch provider`,
+    `  /model [name]      switch model (no name: pick from a list)`,
+    `  /provider [name]   switch provider, or add a key (no name: pick from a list)`,
     `  /tools             list active tools`,
     `  /stats /context    session + context-window breakdown`,
-    `  /effort low|medium|high   set reasoning effort (OpenAI-compatible)`,
+    `  /effort low|medium|high   how much the model thinks`,
     `  /permissions [mode]        view/set permission mode (default/ask/acceptEdits/bypass)`,
     `  /check [command|off]       run a command after edits, e.g. /check npm test; the model fixes failures`,
     `  /cost              tokens used in this session, per model`,
@@ -792,6 +818,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     `  /rewind [n] [files] continue from user turn n+1 (keeps 1..n); 'files' rolls back changes turns > n made`,
     `  /goal <text|stop|status>  persistent goal injected in every turn`,
     `  /brief             catch-me-up summary of this session`,
+    `  /commit [note]     commit the current changes with a message in the project's style`,
     `  /review  /security-review   guided review passes of the current diff`,
     `  /search <query>    quick web lookup through the agent`,
     `  /config            open ~/.ardan/settings.json in your editor`,
@@ -830,10 +857,10 @@ export async function startRepl(options: ReplOptions): Promise<void> {
     return new Promise<never>(() => {}); // never continue the caller
   };
 
-  const switchProvider = (name: string): void => {
+  const switchProvider = async (name: string): Promise<void> => {
     try {
       const next = resolveProviderName(name);
-      provider = createSessionProvider(next, undefined, settings);
+      provider = createSessionProvider(next, next === 'ollama' ? await ollamaModel(settings) : undefined, settings);
       providerName = next;
       activeProvider.current = provider;
       rebuildTools();
@@ -846,6 +873,11 @@ export async function startRepl(options: ReplOptions): Promise<void> {
 
   const switchModel = async (model: string): Promise<void> => {
     if (!model) {
+      if (fullTerminal()) {
+        const picked = await pickModel(providerName, settings, activeProvider.current.model);
+        if (picked) await switchModel(picked);
+        return;
+      }
       const models = (await activeProvider.current.listModels?.()) || [];
       console.log(cyan(`  ${providerName} models:`));
       for (const entry of models.slice(0, 60)) console.log(`    ${entry}`);
@@ -855,7 +887,8 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       provider = createSessionProvider(providerName, model, settings);
       activeProvider.current = provider;
       rebuildTools();
-      console.log(green(`  ● model → ${provider.model}`));
+      if (fullTerminal()) saveChoice(settings, providerName, { model });
+      console.log(green(`  ● model → ${provider.model}`), dim(fullTerminal() ? '(also the next time you start)' : ''));
     } catch (error) {
       console.error(red(`  ✖ ${(error as Error).message}`));
     }
@@ -934,8 +967,15 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         await switchModel(arg);
         return;
       case '/provider':
-        if (arg) switchProvider(arg);
-        else console.log(`  provider: ${cyan(providerName)} ${dim(`(${activeProvider.current.model})`)}`);
+        if (arg) await switchProvider(arg);
+        else if (fullTerminal()) {
+          const picked = await pickProvider(settings);
+          if (!picked) return;
+          await switchProvider(picked);
+          if (providerName !== picked) return; // it said why
+          saveChoice(settings, picked, {});
+          await switchModel('');
+        } else console.log(`  provider: ${cyan(providerName)} ${dim(`(${activeProvider.current.model})`)}`);
         return;
       case '/tools': {
         console.log(cyan(`  ${tools.length} tools ${dim(`(plan mode: ${planMode ? 'on' : 'off'})`)}`));
@@ -962,7 +1002,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         if (!arg) {
           console.log(
             `  reasoning effort: ${settings.reasoningEffort ? cyan(settings.reasoningEffort) : dim('unset')}` +
-              dim('  (usage: /effort low|medium|high — applies to OpenAI-compatible providers on the next /provider or /model switch)'),
+              dim('  (usage: /effort low|medium|high)'),
           );
           return;
         }
@@ -972,7 +1012,9 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         }
         settings.reasoningEffort = arg.toLowerCase();
         updateSettings({ reasoningEffort: settings.reasoningEffort });
-        console.log(green(`  ● reasoning effort → ${settings.reasoningEffort}${dim(' (rebuilt on next /provider or /model switch)')}`));
+        provider = createSessionProvider(providerName, activeProvider.current.model, settings);
+        activeProvider.current = provider;
+        console.log(green(`  ● reasoning effort → ${settings.reasoningEffort}`));
         return;
       }
       case '/permissions': {
@@ -1015,13 +1057,14 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         return;
       }
       case '/resume': {
-        if (!arg) {
-          console.log(yellow('  usage: /resume <session-id> (see /sessions)'));
+        const id = arg || (fullTerminal() ? await pickSession(workdir, store.id) : '');
+        if (!id) {
+          if (!fullTerminal()) console.log(yellow('  usage: /resume <session-id> (see /sessions)'));
           return;
         }
-        const target = new SessionStore(workdir, arg);
+        const target = new SessionStore(workdir, id);
         if (!fs.existsSync(target.file)) {
-          console.log(red(`  ✖ no session '${arg}' for this project (see /sessions)`));
+          console.log(red(`  ✖ no session '${id}' for this project (see /sessions)`));
           return;
         }
         store = target;
@@ -1031,8 +1074,8 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         history.length = 0;
         buildSystem();
         history.push(...rebuilt);
-        store.appendEvent({ type: 'summary', text: `resumed from ${arg}` });
-        console.log(green(`  ● resumed ${arg} (${rebuilt.length} events)`));
+        store.appendEvent({ type: 'summary', text: `resumed from ${id}` });
+        console.log(green(`  ● resumed ${id} (${rebuilt.length} events)`));
         return;
       }
       case '/clear': {
@@ -1179,11 +1222,14 @@ export async function startRepl(options: ReplOptions): Promise<void> {
       }
       case '/mcp': {
         if (!Object.keys(settings.mcpServers || {}).length && !mcpServers.length) {
-          console.log(dim('  no MCP servers configured — add to ~/.ardan/settings.json "mcpServers"'));
+          console.log(dim('  no MCP servers yet; in a shell: ardan mcp add <name> <https://address> or ardan mcp add <name> -- <command>'));
           return;
         }
         for (const server of mcpServers) {
           console.log(`  ${green('●')} ${server.serverName}`);
+        }
+        for (const name of Object.keys(settings.mcpServers || {})) {
+          if (!mcpServers.some((server) => server.serverName === name)) console.log(`  ${red('✖')} ${name} ${dim('(did not connect, see the start of this session)')}`);
         }
         console.log(`  connected servers: ${mcpServers.length}, mcp tools: ${mcpTools.length}`);
         return;
@@ -1419,6 +1465,13 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         await runTurn('Brief catch-me-up: summarize what we have done in this session so far in at most 8 bullet points (from the conversation so far), then note what is left. No tools needed.');
         return;
       }
+      case '/commit': {
+        await runTurn(`Commit the current changes in this git repository.
+1. Run git status, git diff and git diff --staged, and git log --oneline -10 to learn the style of its messages.
+2. If something is staged, commit only that. Otherwise stage the files that belong to this work by name; leave out unrelated changes, build output and anything that may hold secrets (.env, keys, credentials), and say what you left out.
+3. Write a short message in the repository's style that says why, not only what. Commit. Do not push, amend, or skip hooks; if a hook fails, report it.${arg ? `\nNote from the user: ${arg}` : ''}`);
+        return;
+      }
       case '/review': {
         await runTurn('Do a code review pass of the current working tree: run git diff (Bash), read the changed files else review the project, then give: findings by severity (blocker/warning/nit) with file:line references, and a final verdict. Do NOT modify files.');
         return;
@@ -1485,7 +1538,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
 
   /* --------------------------------------------------------------- loop */
   let lastCtrlC = 0;
-  let inputHistory: string[] = [];
+  const inputHistory = fullTerminal() && !options.oneShot ? SessionStore.recentPrompts(workdir).map((text) => text.replaceAll('\n', NEWLINE)) : [];
   const askLine = (promptText: string): Promise<string | null> =>
     new Promise((resolve) => {
       let settled = false;
@@ -1506,7 +1559,7 @@ export async function startRepl(options: ReplOptions): Promise<void> {
         historySize: 200,
         history: inputHistory,
       });
-      rl.on('history', (entries) => (inputHistory = [...entries]));
+      rl.on('history', (entries) => inputHistory.splice(0, Infinity, ...entries));
       rl.on('SIGINT', () => {
         const now = Date.now();
         if (now - lastCtrlC < 1500) {

@@ -166,7 +166,7 @@ ardan --yes --check "npm test" "fix issue 12" # exit code 1 unless the tests pas
 ardan --json "list the API routes"          # {"ok","text","files","usage",...} for scripts
 ardan --plan "how should we add caching?"   # research + plan only
 ardan --continue                           # pick up where you left off
-ardan -p anthropic -m claude-sonnet-4-5    # choose provider and model
+ardan -p anthropic -m claude-sonnet-5-6    # choose provider and model
 cat tasks.txt | ardan                      # scripted: one prompt / command per line
 ```
 
@@ -193,8 +193,9 @@ When the agent wants to do something risky, you decide:
 |---|---|
 | `/help` | list commands |
 | `/plan` | toggle read-only plan mode |
-| `/model <name>` · `/provider <name>` | switch model / provider mid-session |
+| `/model [name]` · `/provider [name]` | switch model / provider; without a name, pick from a searchable list |
 | `/effort <low\|medium\|high>` | reasoning effort for models that support it |
+| `/commit [note]` | commit the current changes with a message in the project's style |
 | `/permissions [mode]` | view or change the permission mode |
 | `/tools` · `/context` · `/status` · `/stats` · `/cost` | inspect the tool catalog, context size and session usage |
 | `/diff` · `/copy` · `/export` | changed files, copy last reply, export transcript |
@@ -202,7 +203,7 @@ When the agent wants to do something risky, you decide:
 | `/goal <text\|stop\|status>` · `/brief` | set a session goal, summarize progress |
 | `/review` · `/security-review` | guided read-only code / security review |
 | `/search <query>` | web search, summarized with links |
-| `/sessions` · `/resume <id>` · `/rename <title>` | manage sessions |
+| `/sessions` · `/resume [id]` · `/rename <title>` | manage sessions |
 | `/clear` · `/compact` | reset or shrink the conversation |
 | `/tasks` · `/schedule` | tracked tasks, scheduled prompts |
 | `/memory` · `/init` | edit / scaffold `ARDAN.md` project memory |
@@ -215,16 +216,22 @@ When the agent wants to do something risky, you decide:
 
 | provider | default model | needs |
 |---|---|---|
-| Ollama | qwen2.5-coder:14b | nothing — runs locally |
-| Anthropic | claude-sonnet-4-5 | `ANTHROPIC_API_KEY` |
-| OpenAI | gpt-4.1 | `OPENAI_API_KEY` |
-| Gemini | gemini-2.5-flash | `GEMINI_API_KEY` |
-| Groq | llama-3.3-70b-versatile | `GROQ_API_KEY` |
-| Mistral | codestral-latest | `MISTRAL_API_KEY` |
+| Ollama | qwen2.5-coder:14b, or one you have installed | nothing — runs locally |
+| Anthropic | claude-sonnet-5-6 | `ANTHROPIC_API_KEY` |
+| OpenAI | gpt-6.2-sol | `OPENAI_API_KEY` |
+| Gemini | gemini-3.8-flash | `GEMINI_API_KEY` |
+| Groq | openai/gpt-oss-120b | `GROQ_API_KEY` |
+| Mistral | mistral-medium-latest | `MISTRAL_API_KEY` |
 | OpenRouter | deepseek/deepseek-chat | `OPENROUTER_API_KEY` |
-| DeepSeek | deepseek-chat | `DEEPSEEK_API_KEY` |
+| DeepSeek | deepseek-flash | `DEEPSEEK_API_KEY` |
+
+The first time you start `ardan` it asks which provider to use, checks your key
+and lets you pick a model. Change any of it later with `/provider` and `/model`,
+or run `ardan setup` again.
 
 ```bash
+ardan setup                # choose provider, key and model
+ardan keys set openai      # asks for the key, so it stays out of your shell history
 ardan providers            # which providers are available and which is picked
 ardan models ollama        # list the models a provider offers
 ardan keys test            # check keys and connectivity
@@ -253,7 +260,8 @@ ardan keys test            # check keys and connectivity
 <details>
 <summary><b>Extended thinking & reasoning effort</b></summary>
 
-`"reasoningEffort": "high"` is sent to OpenAI-compatible reasoning models.
+`/effort low|medium|high` sets how much the model thinks (Claude 4.6 and newer,
+OpenAI and compatible servers); DeepSeek thinks only when it is set.
 With `"alwaysThinking": true`, Claude and Gemini think before answering and the
 thinking is shown as it arrives. `maxThinkingTokens` sets the budget for Gemini
 and for Claude 4.5 and older; newer Claude models decide for themselves.
@@ -320,7 +328,7 @@ To run some of them on a cheaper or faster model, route them in
 `~/.ardan/settings.json` (`provider` or `provider/model`; `default` covers the rest):
 
 ```json
-"agentRouting": { "auditor": "anthropic", "default": "groq/llama-3.3-70b-versatile" }
+"agentRouting": { "auditor": "anthropic", "default": "groq/openai/gpt-oss-120b" }
 ```
 
 ### Skills & output styles
@@ -334,11 +342,17 @@ Put any of these in `~/.ardan/` instead to use them in every project.
 ### MCP servers
 
 ```bash
-ardan mcp add github -- npx -y @modelcontextprotocol/server-github
+ardan mcp add files -- npx -y @modelcontextprotocol/server-filesystem .    # a program on this computer
+ardan mcp add docs https://mcp.example.com/mcp                           # a server on the web
+ardan mcp add work https://mcp.example.com/mcp --header 'Authorization: Bearer ${WORK_TOKEN}'
 ardan mcp list
 ```
 
-Their tools show up as `mcp__github__<tool>`, their resources through
+`${WORK_TOKEN}` is read from the environment on every start, so the token itself
+is not saved (single quotes keep your shell from filling it in). Servers that
+only offer a browser login (OAuth) are not supported yet.
+
+Their tools show up as `mcp__files__<tool>`, their resources through
 `ListMcpResources` / `ReadMcpResource`, and `/mcp` shows connection status.
 
 ### Hooks
@@ -392,7 +406,7 @@ Engineering choices worth calling out:
 - **Local-first networking.** The Ollama adapter streams over raw
   `node:http` with no time-to-first-byte limit, so slow CPU-only machines
   that take minutes to load a model still work.
-- **Protocol clients from scratch.** MCP (JSON-RPC 2.0 over stdio) and LSP
+- **Protocol clients from scratch.** MCP (JSON-RPC 2.0 over stdio and HTTP) and LSP
   (Content-Length framed JSON-RPC) are implemented directly, including
   buffering of messages split across pipe chunks.
 - **Clean shutdown.** Ardan closes its HTTP connection pool and lets the
@@ -447,7 +461,7 @@ Settings live in `~/.ardan/settings.json`:
   "defaultProvider": "ollama",
   "permissions": "ask",
   "maxTurns": 30,
-  "maxTokens": 8192,
+  "maxTokens": 16000,
   "reasoningEffort": "high",
   "alwaysThinking": false,
   "maxThinkingTokens": 4096,
@@ -489,7 +503,7 @@ Settings live in `~/.ardan/settings.json`:
 | area | in Ardan |
 |---|---|
 | **Agent design** | a tool-using LLM loop with permissions, plan mode, sub-agents, checkpoints and context compaction |
-| **Protocols, built by hand** | 6 wire formats with no SDKs: OpenAI SSE, Anthropic SSE, Gemini SSE, Ollama NDJSON, MCP (JSON-RPC over stdio) and LSP (Content-Length framed JSON-RPC) |
+| **Protocols, built by hand** | 7 wire formats with no SDKs: OpenAI Chat and Responses SSE, Anthropic SSE, Gemini SSE, Ollama NDJSON, MCP (JSON-RPC over stdio and HTTP) and LSP (Content-Length framed JSON-RPC) |
 | **Streaming parsers** | incremental SSE/NDJSON decoding and a tool-call extractor that copes with JSON split across network chunks |
 | **Process management** | shell commands that move to the background after 15 s, output streaming, process-tree kill, clean shutdown |
 | **Cross-platform** | the same code on Linux, macOS and Windows (Bash and PowerShell, `.cmd` shims, path handling) |

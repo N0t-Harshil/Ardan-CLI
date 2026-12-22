@@ -18,6 +18,8 @@ import { checkRules, previewCall } from '../src/permissions.ts';
 import { bashTool } from '../src/tools/bash.ts';
 import { repoMapTool } from '../src/tools/inspect.ts';
 import { grepTool } from '../src/tools/globgrep.ts';
+import { fileMentions } from '../src/repl.ts';
+import { SessionStore } from '../src/session.ts';
 import type { ChatMessage, Provider, Settings, StreamEvent, ToolContext, ToolDef } from '../src/types.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -461,4 +463,37 @@ test('Anthropic: text streams live, thinking is replayed inside a tool loop, new
   assert.equal(bodies[1].thinking.type, 'enabled');
   assert.deepEqual(bodies[1].messages[1].content[0], block);
   assert.equal(bodies[2].messages[1].content[0].type, 'text', 'finished turns drop their thinking');
+});
+
+test('a mistyped option stops with an error instead of swallowing the task', { timeout: 20_000 }, async () => {
+  for (const [args, message] of [[['--plann', 'do it'], /unknown option --plann/], [['do it', '--model'], /--model needs a value/], [['-x', 'do it'], /unknown option -x/]] as const) {
+    const result = await cli({ replies: [], args: [...args] });
+    assert.equal(result.code, 1);
+    assert.match(result.output, message);
+    assert.equal(result.requests.length, 0);
+  }
+});
+
+test('@ finds files anywhere in the project and quotes odd names', () => {
+  const dir = tmpDir('mention');
+  fs.mkdirSync(path.join(dir, 'src', 'deep'), { recursive: true });
+  for (const file of ['src/deep/user-card.ts', 'src/abuser.ts', 'my notes.md', 'readme.md']) fs.writeFileSync(path.join(dir, file), '');
+  assert.deepEqual(fileMentions('user', dir), ['@src/deep/user-card.ts', '@src/abuser.ts']);
+  assert.deepEqual(fileMentions('deep/us', dir), ['@src/deep/user-card.ts']);
+  assert.deepEqual(fileMentions('src/', dir), ['@src/abuser.ts', '@src/deep/', '@src/deep/user-card.ts']);
+  assert.deepEqual(fileMentions('my', dir), ['@"my notes.md"']);
+});
+
+test('earlier prompts come back newest first, without messages Ardan sent itself', () => {
+  const previous = process.env.ARDAN_CONFIG_DIR;
+  process.env.ARDAN_CONFIG_DIR = tmpDir('hist');
+  try {
+    const store = new SessionStore('/some/project');
+    for (const text of ['one', 'two', '[automatic check] fix it', 'one']) store.appendEvent({ type: 'user', text });
+    assert.deepEqual(SessionStore.recentPrompts('/some/project'), ['one', 'two']);
+    assert.deepEqual(SessionStore.recentPrompts('/other'), []);
+  } finally {
+    if (previous === undefined) delete process.env.ARDAN_CONFIG_DIR;
+    else process.env.ARDAN_CONFIG_DIR = previous;
+  }
 });

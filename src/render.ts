@@ -375,7 +375,7 @@ export async function askPermission(
     console.log(`${yellow('╰─')} Allow this?`);
     const choice = await selectOption(
       ['Yes', `Yes, and allow all ${SCOPES[category] || category.replace('mcp:', 'tools of ')} this session`, 'No'],
-      'yan',
+      { shortcuts: 'yan' },
     );
     return choice === 0 ? 'allow' : choice === 1 ? 'always' : 'deny';
   }

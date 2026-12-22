@@ -282,6 +282,19 @@ export class SessionStore {
     return copy;
   }
 
+  /** What was typed in this folder before, newest first. */
+  static recentPrompts(cwd: string, limit = 200): string[] {
+    const prompts = new Set<string>();
+    for (const { id } of SessionStore.list(cwd).slice(0, 20)) {
+      for (const { text } of new SessionStore(cwd, id).eventsOfType('user').reverse()) {
+        // [..] marks messages Ardan sent by itself; long ones were pasted
+        if (typeof text === 'string' && !text.startsWith('[') && text.length < 2000) prompts.add(text);
+        if (prompts.size >= limit) return [...prompts];
+      }
+    }
+    return [...prompts];
+  }
+
   static list(cwd: string): SessionMeta[] {
     const dir = projectDir(cwd);
     try {

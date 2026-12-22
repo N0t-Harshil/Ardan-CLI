@@ -7,6 +7,8 @@ import { findJob, jobStatus, killJob, listJobs, logFile, reportJob, startJob, wa
 import { pluginCommand } from './plugins/install.ts';
 import {
   autoPickProvider,
+  installedOllamaModels,
+  ollamaModel,
   createProvider,
   defaultModelFor,
   findApiKey,
@@ -17,6 +19,8 @@ import {
 } from './config.ts';
 import { PROVIDER_META, resolveProviderName } from './providers/base.ts';
 
+import { pickSession, runSetup } from './setup.ts';
+import { readSecret } from './ui.ts';
 import type { Settings } from './types.ts';
 
 export const VERSION = '0.6.0';
@@ -28,7 +32,8 @@ ${bold('Usage')}
   ardan "<task>"              one-shot agent run (scripts, CI)
   echo "<task>" | ardan       piped: each line is a prompt, /command or !shell
   ardan --continue            resume the latest session for this folder
-  ardan --resume <id>         resume a specific session
+  ardan --resume [id]         pick an earlier session to continue
+  ardan setup                 choose the AI provider, key and model
 
 ${bold('Options')}
   -p, --provider <name>       ollama | anthropic | openai | gemini | groq | mistral | openrouter | deepseek
@@ -39,7 +44,7 @@ ${bold('Options')}
       --bg [--name <name>]    run the task in the background (add --yes to let it change files)
       --plan                  start in plan mode (read-only tools)
       --cwd <dir>             working directory (default: current)
-      --resume <id>           resume session id
+      --resume [id]           resume a session (no id: pick from a list)
   -c, --continue              resume latest session
       --fork                  with --resume/--continue: branch into a new session
   -h, --help                  this help
@@ -49,10 +54,11 @@ ${bold('Subcommands')}
   ardan providers             available providers + key status
   ardan models [provider]     list models from the API
   ardan keys list             which API keys are configured
-  ardan keys set <provider> <key>
+  ardan keys set <provider>   asks for the key, so it stays out of your shell history
   ardan keys test [provider]  verify reachability/keys
-  ardan mcp list              configured MCP stdio servers
-  ardan mcp add <name> -- <command> [args...]
+  ardan mcp list              configured MCP servers
+  ardan mcp add <name> [--env KEY=value] -- <command> [args...]
+  ardan mcp add <name> <https://address> [--header "Authorization: Bearer ..."]
   ardan mcp remove <name>
   ardan plugin install <owner/repo[/path] | git url | ./folder>   add skills, commands, agents
   ardan plugin list | update [name] | remove <name>
@@ -82,9 +88,12 @@ const argv = process.argv.slice(2);
 const positional: string[] = [];
 const flags: Record<string, string | boolean> = {};
 const BOOL_FLAGS = new Set(['yes', 'plan', 'continue', 'fork', 'json', 'bg', 'follow']);
+const VALUE_FLAGS = ['provider', 'model', 'check', 'name', 'cwd', 'resume', 'timeout', 'header', 'env'];
 const SHORTS: Record<string, string> = {
   p: 'provider', m: 'model', y: 'yes', c: 'continue', f: 'follow',
 };
+
+const lists = { header: [] as string[], env: [] as string[] }; // may be given more than once
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -93,26 +102,26 @@ for (let i = 0; i < argv.length; i++) {
     positional.push(...argv.slice(i + 1));
     break;
   }
-  if (arg.startsWith('--')) {
-    const name = arg.slice(2);
-    if (BOOL_FLAGS.has(name)) {
-      flags[name] = true;
-    } else {
-      const value = argv[++i];
-      flags[name] = value === undefined ? true : value;
-    }
-  } else if (arg.startsWith('-') && arg.length === 2) {
-    const name = SHORTS[arg.slice(1)];
-    if (!name) continue;
-    if (BOOL_FLAGS.has(name)) {
-      flags[name] = true;
-    } else {
-      const value = argv[++i];
-      flags[name] = value === undefined ? true : value;
-    }
-  } else {
+  if (!/^-(-.|[a-z]$)/i.test(arg)) {
     positional.push(arg);
+    continue;
   }
+  const name = arg.startsWith('--') ? arg.slice(2) : SHORTS[arg.slice(1)] || '';
+  if (BOOL_FLAGS.has(name)) flags[name] = true;
+  else if (VALUE_FLAGS.includes(name)) {
+    const value = argv[++i];
+    if (value === undefined && name !== 'resume') fail(`${arg} needs a value`);
+    if (name === 'header' || name === 'env') lists[name].push(value);
+    flags[name] = value ?? true;
+  } else {
+    // taking it for something else could swallow the task or drop a safety option
+    fail(`unknown option ${arg} (see ardan --help; to use it as text, put -- before the task)`);
+  }
+}
+
+function fail(message: string): never {
+  console.error(red(`✖ ${message}`));
+  process.exit(1);
 }
 
 /* --------------------------------------------------------- subcommands */
@@ -135,9 +144,9 @@ if (subcommand === 'keys') {
   const action = positional[1] || 'list';
   if (action === 'set') {
     const provider = positional[2];
-    const key = positional[3];
+    const key = positional[3] || (provider && fullTerminal() ? await readSecret(`${provider} key (hidden): `) : undefined);
     if (!provider || !key) {
-      console.log('usage: ardan keys set <provider> <key>');
+      console.log('usage: ardan keys set <provider>   (asks for the key)');
       process.exit(1);
     }
     saveKey(provider, key);
@@ -176,15 +185,22 @@ if (subcommand === 'keys') {
 
 if (subcommand === 'mcp') {
   const action = positional[1];
-  const serverMap = { ...(settings.mcpServers || {}) } as Record<string, { command: string; args?: string[]; env?: Record<string, string> }>;
+  const serverMap = { ...(settings.mcpServers || {}) } as NonNullable<Settings['mcpServers']>;
   if (action === 'add') {
     const name = positional[2];
     const rest = positional.slice(3);
     if (!name || !rest.length) {
-      console.log('usage: ardan mcp add <name> <command> [args...]   (or list / remove)');
+      console.log('usage: ardan mcp add <name> <https://address> [--header "Name: value"]\n       ardan mcp add <name> [--env KEY=value] -- <command> [args...]');
       process.exit(1);
     }
-    serverMap[name] = { command: rest[0], args: rest.slice(1) };
+    const pairs = (entries: string[], separator: string): Record<string, string> => Object.fromEntries(entries.map((entry) => {
+      const at = entry.indexOf(separator);
+      if (at < 1) fail(`"${entry}" should look like Name${separator}value`);
+      return [entry.slice(0, at).trim(), entry.slice(at + 1).trim()];
+    }));
+    serverMap[name] = /^https?:\/\//.test(rest[0])
+      ? { url: rest[0], headers: pairs(lists.header, ':') }
+      : { command: rest[0], args: rest.slice(1), env: pairs(lists.env, '=') };
     updateSettings({ mcpServers: serverMap });
     console.log(
       green(`✔ MCP server '${name}' saved — restart ardan to connect:\n  ${rest.join(' ')}`),
@@ -204,10 +220,10 @@ if (subcommand === 'mcp') {
   }
   console.log(bold('MCP servers'));
   if (!Object.keys(serverMap).length) {
-    console.log(dim('  none configured — add one: ardan mcp add github -- npx -y @modelcontextprotocol/server-github'));
+    console.log(dim('  none configured — add one: ardan mcp add files -- npx -y @modelcontextprotocol/server-filesystem .'));
   }
   for (const [name, config] of Object.entries(serverMap)) {
-    console.log(`  ${cyan(name)}  ${dim([config.command, ...(config.args || [])].join(' '))}`);
+    console.log(`  ${cyan(name)}  ${dim(config.url || [config.command, ...(config.args || [])].join(' '))}`);
   }
   process.exit(0);
 }
@@ -237,7 +253,7 @@ if (subcommand === 'providers') {
         : Boolean(findApiKey(provider, settings));
     const mark = available ? green('●') : dim('○');
     const current = provider === chosen ? magenta('  ← default') : '';
-    console.log(`  ${mark} ${cyan(provider.padEnd(11))} ${model}${current}`);
+    console.log(`  ${mark} ${cyan(provider.padEnd(11))} ${model}${provider === 'ollama' ? ' (local, free)' : ''}${current}`);
   }
   console.log(dim(`  default picked from ~/.ardan/settings.json → ${chosen}`));
   process.exit(0);
@@ -330,19 +346,31 @@ if (!fs.existsSync(workdir)) {
 }
 process.chdir(workdir);
 
-const chosenProvider = resolveProviderName(
-  (typeof flags.provider === 'string' ? flags.provider : undefined) ||
-  process.env.ARDAN_PROVIDER ||
-  settings.defaultProvider ||
-  autoPickProvider(settings),
-);
+const setup = subcommand === 'setup' && positional.length === 1;
+const prompt = positional.length && !setup ? positional.join(' ') : undefined;
+const fullScreen = fullTerminal() && !prompt;
+const named = (typeof flags.provider === 'string' ? flags.provider : undefined) || process.env.ARDAN_PROVIDER;
+
+if (setup && !fullScreen) fail('setup needs a terminal; in scripts set ARDAN_PROVIDER, ARDAN_MODEL and the API key variable');
+let chosenProvider = resolveProviderName(named || settings.defaultProvider || autoPickProvider(settings));
+/** Undefined when Ollama is not in use or not running. */
+let localModels = chosenProvider === 'ollama' ? await installedOllamaModels(settings) : undefined;
+// someone who chose a provider before gets told what is wrong with it instead
+const nothingToUse = fullScreen && !named && !settings.defaultProvider && !localModels?.length && !findApiKey(chosenProvider, settings);
+if (setup || nothingToUse) {
+  if (!(await runSetup(settings))) {
+    console.log(dim('  nothing was changed; run "ardan setup" when you are ready'));
+    process.exit(0);
+  }
+  chosenProvider = settings.defaultProvider;
+  localModels = chosenProvider === 'ollama' ? await installedOllamaModels(settings) : undefined;
+}
 const chosenModel =
   (typeof flags.model === 'string' ? flags.model : undefined) ||
   process.env.ARDAN_MODEL ||
+  (localModels ? await ollamaModel(settings) : undefined) ||
   settings.providers?.[chosenProvider]?.model ||
   defaultModelFor(chosenProvider);
-
-const prompt = positional.length ? positional.join(' ') : undefined;
 
 let printJson: ((result: object) => void) | undefined;
 if (flags.json) {
@@ -355,13 +383,18 @@ if (flags.json) {
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
 }
 
-const fullScreen = fullTerminal() && !prompt;
 let problem: string | undefined;
-if (fullScreen && chosenProvider === 'ollama') {
-  const running = await fetch(`${getApiBase('ollama', settings)}/api/tags`, { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
-  if (!running) problem = 'Ollama is not running: open its app or run "ollama serve"';
+if (chosenProvider === 'ollama') {
+  if (!localModels) problem = 'Ollama is not running: open its app or run "ollama serve"';
+  else if (!localModels.length) problem = 'Ollama has no model yet: run "ollama pull qwen2.5-coder:7b"';
 }
 printBanner({ version: VERSION, provider: chosenProvider, model: chosenModel, folder: workdir, problem }, fullScreen);
+
+let resumeId = typeof flags.resume === 'string' ? flags.resume : undefined;
+if (flags.resume === true) {
+  if (!fullScreen) fail('--resume needs a session id here (ardan --continue takes the latest)');
+  resumeId = await pickSession(workdir);
+}
 
 // not awaited: on exit the REPL lets the event loop drain naturally, and an
 // unsettled top-level await would turn that into exit code 13
@@ -369,7 +402,7 @@ void startRepl({
   workdir,
   providerName: chosenProvider,
   modelOverride: chosenModel,
-  resumeId: typeof flags.resume === 'string' ? (flags.resume as string) : undefined,
+  resumeId,
   continueFlag: Boolean(flags.continue),
   fork: Boolean(flags.fork),
   autoYes: Boolean(flags.yes) || process.env.ARDAN_AUTO_ACCEPT === '1',
