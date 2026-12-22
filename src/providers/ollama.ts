@@ -8,10 +8,11 @@ import type {
   StreamEvent,
   ToolCall,
   ToolDef,
+  Usage,
 } from '../types.ts';
 import type { ProviderMeta } from './base.ts';
 
-const NUM_CTX = Number(process.env.ARDAN_OLLAMA_NUM_CTX || 32768);
+export const NUM_CTX = Number(process.env.ARDAN_OLLAMA_NUM_CTX || 32768);
 
 /**
  * POST and stream the response body with node:http. Unlike global fetch
@@ -141,6 +142,7 @@ export class OllamaProvider implements Provider {
     let buffer = '';
     let callIndex = 0;
     let tokensPerSecond = 0;
+    let usage: Usage | undefined;
 
     const handleLine = async (line: string): Promise<AsyncGenerator<StreamEvent>> => (async function* () {
       const chunk = JSON.parse(line);
@@ -157,6 +159,7 @@ export class OllamaProvider implements Provider {
         }
       }
       if (chunk?.error) throw new ProviderError(`ollama: ${chunk.error}`, 'ollama');
+      if (chunk?.done) usage = { input: chunk.prompt_eval_count || 0, output: chunk.eval_count || 0 };
       // generation speed as Ollama measures it (eval_duration is in ns),
       // excluding model load and prompt prefill
       if (chunk?.done && chunk.eval_count && chunk.eval_duration) {
@@ -177,7 +180,7 @@ export class OllamaProvider implements Provider {
     if (buffer.trim()) yield* await handleLine(buffer.trim());
 
     if (tokensPerSecond) this.lastTokensPerSecond = tokensPerSecond;
-    yield { type: 'end', tokensPerSecond: tokensPerSecond || undefined };
+    yield { type: 'end', tokensPerSecond: tokensPerSecond || undefined, usage };
   }
 
   async listModels(): Promise<string[]> {

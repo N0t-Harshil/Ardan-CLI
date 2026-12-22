@@ -10,8 +10,9 @@ const ENABLE_COLOR =
 const BK = String.fromCharCode(96);
 const TRI = `${BK}${BK}${BK}`; // the marker a model uses to open/close a fenced block
 
+/** Bold/dim (1, 2) are closed by 22, foreground colors by 39. */
 export const color = (code: string, text: string) =>
-  ENABLE_COLOR ? `\x1b[${code}m${text}\x1b[22m` : text;
+  ENABLE_COLOR ? `\x1b[${code}m${text}\x1b[${code.length === 1 ? 22 : 39}m` : text;
 
 export const dim = (text: string) => color('2', text);
 export const bold = (text: string) => color('1', text);
@@ -60,6 +61,8 @@ export class LiveRenderer implements Renderer {
   private toolNames = new Set<string>();
   private suppress: { buffer: string } | null = null;
   private wb = ''; // streamed-char window (line assembler)
+  private midLine = false; // part of the current line is already on screen
+  private inThinking = false;
 
   constructor(
     print: (line: string) => void = (line) => console.log(line),
@@ -92,6 +95,11 @@ export class LiveRenderer implements Renderer {
       if (newlineAt === -1) break;
       const line = this.wb.slice(0, newlineAt);
       this.wb = this.wb.slice(newlineAt + 1);
+      if (this.midLine) {
+        this.midLine = false;
+        this.emit(`${line}\n`);
+        continue;
+      }
       if (this.suppress) {
         if (this.isCloseLine(line)) {
           this.closeSuppress(line);
@@ -102,10 +110,32 @@ export class LiveRenderer implements Renderer {
       }
       if (this.opensSuppress(line)) {
         this.suppress = { buffer: `${line}\n` };
-      } else {
-        this.write(`${line}\n`);
+      } else if (!this.isBareCall(line)) {
+        this.emit(`${line}\n`);
       }
     }
+    // Show a partial line right away unless it may still become a tool call.
+    if (this.wb && !this.suppress && (this.midLine || !this.mayHideLine(this.wb))) {
+      this.emit(this.wb);
+      this.wb = '';
+      this.midLine = true;
+    }
+  }
+
+  private emit(text: string): void {
+    this.stopSpinner();
+    this.write(text);
+  }
+
+  private mayHideLine(partial: string): boolean {
+    const start = partial.trimStart();
+    return TRI.startsWith(start) || start.startsWith(TRI) || start.startsWith('{');
+  }
+
+  /** A whole line that is just {"name": "<tool>", ...}, as small models write it. */
+  private isBareCall(line: string): boolean {
+    const trimmed = line.trim();
+    return trimmed.startsWith('{') && Boolean(parseSingleCall(trimmed, this.toolNames));
   }
 
   private opensSuppress(line: string): boolean {
@@ -148,6 +178,7 @@ export class LiveRenderer implements Renderer {
   }
 
   private flushPending(): void {
+    const insideFence = Boolean(this.suppress);
     if (this.suppress) {
       // Turn ended while a fenced block was open — flush it verbatim.
       this.write(this.suppress.buffer);
@@ -155,10 +186,13 @@ export class LiveRenderer implements Renderer {
       this.lastOutputWasText = true;
     }
     if (this.wb) {
-      this.write(this.wb);
+      if (insideFence || !this.isBareCall(this.wb)) {
+        this.write(this.wb);
+        this.lastOutputWasText = true;
+      }
       this.wb = '';
-      this.lastOutputWasText = true;
     }
+    this.midLine = false;
   }
 
   /* -------------------------------------------------------- spinner */
@@ -176,7 +210,8 @@ export class LiveRenderer implements Renderer {
     }, 180);
   }
 
-  private stopSpinner(): void {
+  /** Also called before anything prompts: the spinner redraws its line and would erase the question. */
+  stopSpinner(): void {
     if (this.spinner) {
       clearInterval(this.spinner);
       this.spinner = undefined;
@@ -195,7 +230,23 @@ export class LiveRenderer implements Renderer {
   /* ---------------------------------------------------------- events */
 
   event(event: RenderEvent): void {
+    if (this.inThinking && event.type !== 'thinking') {
+      this.inThinking = false;
+      this.print('');
+    }
     switch (event.type) {
+      case 'thinking': {
+        if (!event.text) break;
+        this.stopSpinner();
+        this.inThinking = true;
+        this.write(dim(event.text));
+        break;
+      }
+      case 'notice': {
+        this.stopSpinner();
+        this.print(yellow(`  ⚑ ${event.text}`));
+        break;
+      }
       case 'turn_start': {
         this.stopSpinner();
         this.ensureFreshLine();
@@ -203,8 +254,8 @@ export class LiveRenderer implements Renderer {
         break;
       }
       case 'text': {
-        this.displayText(event.text || '');
         this.lastOutputWasText = true;
+        this.displayText(event.text || '');
         break;
       }
       case 'tool_call': {
@@ -225,6 +276,7 @@ export class LiveRenderer implements Renderer {
       }
       case 'status': {
         this.stopSpinner();
+        this.flushPending();
         this.ensureFreshLine();
         break;
       }
@@ -236,6 +288,7 @@ export class LiveRenderer implements Renderer {
       }
       case 'error': {
         this.stopSpinner();
+        this.flushPending();
         this.ensureFreshLine();
         this.print(red(`  ✖ ${event.text}`));
         break;
@@ -246,52 +299,30 @@ export class LiveRenderer implements Renderer {
 
 /* -------------------------------------------------- permission prompt */
 
-export async function askPermission(
-  tool: string,
-  call: string,
-  isWrite: boolean,
-): Promise<PermissionAnswer> {
+export async function askPermission(tool: string, call: string, preview: string[] = []): Promise<PermissionAnswer> {
   clearLine();
-  process.stdout.write(
-    yellow(`  ? ${bold(tool)} ${dim(call)}\n    allow? [y] once  [a] this session  [n] no `),
-  );
-  const answer = await readAnswer();
-  return answer === 'a'
-    ? 'always'
-    : answer === 'y'
-      ? 'allow'
-      : 'deny';
+  console.log(yellow(`  ? ${bold(tool)} ${dim(call)}`));
+  for (const line of preview) {
+    console.log(`      ${line.startsWith('+ ') ? green(line) : line.startsWith('- ') ? red(line) : line}`);
+  }
+  const answer = (await readUserLine(yellow('    allow? [y] once  [a] this session  [n] no '))).trim().toLowerCase();
+  if (answer === 'a' || answer === 'always') return 'always';
+  return answer === 'y' || answer === 'yes' ? 'allow' : 'deny';
 }
 
-function readAnswer(): Promise<string> {
-  return new Promise((resolve) => {
-    if (!process.stdin.isTTY) {
-      process.stdout.write(dim('(non-tty: denying) '));
-      resolve('n');
-      return;
-    }
-    process.stdin.setEncoding('utf8');
-    const onLine = (chunk: string) => {
-      cleanup();
-      resolve(chunk.trim().toLowerCase());
-    };
-    const cleanup = () => {
-      process.stdin.off('data', onLine);
-      process.stdin.pause();
-    };
-    process.stdin.once('data', onLine);
-    process.stdin.resume();
-  });
-}
-
-/** One-shot prompt on a fresh readline interface (question tools). */
+/** One-shot prompt on a fresh readline interface. Ctrl+C / Ctrl+D answer with ''. */
 export async function readUserLine(prompt: string): Promise<string> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    return await new Promise<string>((resolve) => {
-      rl.question(prompt, (answer) => resolve(answer));
+  return await new Promise<string>((resolve) => {
+    rl.on('close', () => resolve(''));
+    rl.on('SIGINT', () => {
+      rl.close();
+      // readline holds the terminal in raw mode, so pass Ctrl+C on to the running turn
+      process.emit('SIGINT');
     });
-  } finally {
-    rl.close();
-  }
+    rl.question(prompt, (answer) => {
+      resolve(answer); // before close(), whose handler resolves with ''
+      rl.close();
+    });
+  });
 }

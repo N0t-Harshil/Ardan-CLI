@@ -26,10 +26,13 @@ function buildContentBlocks(
     .join('\n\n');
 
   const wire: Array<{ role: string; content: ContentBlock[] }> = [];
-  for (const msg of messages) {
+  // Thinking blocks must be replayed while a tool loop is running and may be
+  // left out afterwards, so send only those newer than the last user prompt.
+  const lastPrompt = messages.findLastIndex((m) => m.role === 'user');
+  for (const [index, msg] of messages.entries()) {
     if (msg.role === 'system') continue;
     if (msg.role === 'assistant') {
-      const blocks: ContentBlock[] = [];
+      const blocks: ContentBlock[] = index > lastPrompt ? [...((msg.thinking || []) as ContentBlock[])] : [];
       if (msg.content) blocks.push({ type: 'text', text: msg.content });
       for (const call of msg.toolCalls || []) {
         blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: call.args });
@@ -55,6 +58,11 @@ function buildContentBlocks(
     wire.push({ role: 'user', content: [{ type: 'text', text: msg.content }] });
   }
   return { system, messages: wire };
+}
+
+/** Claude 4.5 and older take a token budget; newer models only accept adaptive thinking. */
+function usesThinkingBudget(model: string): boolean {
+  return /claude-3|-4-[0-5](?!\d)|-4-20\d{6}/.test(model);
 }
 
 export class AnthropicProvider implements Provider {
@@ -107,7 +115,9 @@ export class AnthropicProvider implements Provider {
       stream: true,
     };
     if (this.alwaysThinking) {
-      body.thinking = { type: 'enabled', budget_tokens: this.maxThinkingTokens };
+      body.thinking = usesThinkingBudget(this.model)
+        ? { type: 'enabled', budget_tokens: this.maxThinkingTokens }
+        : { type: 'adaptive', display: 'summarized' };
     }
     if (system) body.system = system;
     if (tools.length) {
@@ -129,9 +139,10 @@ export class AnthropicProvider implements Provider {
       throw new ProviderError(`HTTP ${response.status}: ${detail}`, this.name, response.status);
     }
 
-    type Block = { type: string; text: string; toolName: string; toolJson: string; id: string };
-    const blocks = new Map<number, Block>();
+    // wire blocks as sent; tool input arrives as JSON fragments
+    const blocks = new Map<number, { block: any; json: string }>();
     let stopReason = '';
+    const usage = { input: 0, output: 0 };
 
     for await (const payload of streamSse(response.body)) {
       let event: any;
@@ -141,27 +152,51 @@ export class AnthropicProvider implements Provider {
         continue;
       }
       switch (event?.type) {
+        case 'message_start': {
+          const counts = event.message?.usage || {};
+          usage.input = (counts.input_tokens || 0) + (counts.cache_creation_input_tokens || 0) + (counts.cache_read_input_tokens || 0);
+          break;
+        }
         case 'content_block_start': {
-          const block = event.content_block || {};
-          blocks.set(event.index, {
-            type: block.type,
-            text: '',
-            toolName: block.name || '',
-            toolJson: '',
-            id: block.id || '',
-          });
+          blocks.set(event.index, { block: { ...event.content_block }, json: '' });
           break;
         }
         case 'content_block_delta': {
           const slot = blocks.get(event.index);
           if (!slot) break;
-          if (event.delta?.type === 'text_delta') slot.text += event.delta.text;
-          if (event.delta?.type === 'thinking_delta') slot.text += event.delta.thinking || '';
-          if (event.delta?.type === 'input_json_delta') slot.toolJson += event.delta.partial_json;
+          const delta = event.delta || {};
+          if (delta.type === 'text_delta') yield { type: 'text', text: delta.text };
+          if (delta.type === 'thinking_delta' && delta.thinking) {
+            slot.block.thinking = (slot.block.thinking || '') + delta.thinking;
+            yield { type: 'thinking', text: delta.thinking };
+          }
+          if (delta.type === 'signature_delta') slot.block.signature = delta.signature;
+          if (delta.type === 'input_json_delta') slot.json += delta.partial_json;
           break;
         }
+        case 'content_block_stop': {
+          const slot = blocks.get(event.index);
+          if (!slot) break;
+          const { block, json } = slot;
+          if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+            yield { type: 'thinking_block', block };
+          }
+          if (block.type === 'tool_use') {
+            let args: Record<string, unknown> = {};
+            try {
+              args = json ? JSON.parse(json) : {};
+            } catch {
+              args = { _raw: json };
+            }
+            yield { type: 'tool_call', call: { id: block.id, name: block.name, args } };
+          }
+          break;
+        }
+        case 'error':
+          throw new ProviderError(event.error?.message || 'stream error', this.name);
         case 'message_delta': {
           stopReason = event.delta?.stop_reason || stopReason;
+          usage.output = event.usage?.output_tokens || usage.output; // cumulative
           break;
         }
         default:
@@ -169,41 +204,39 @@ export class AnthropicProvider implements Provider {
       }
     }
 
-    // Text blocks first ( streamed separately for live output ), then tools.
-    const ordered = [...blocks.entries()].sort((a, b) => a[0] - b[0]);
-    for (const [, block] of ordered) {
-      if (block.type === 'text' && block.text) {
-        yield { type: 'text', text: block.text };
-      }
-    }
-    for (const [, block] of ordered) {
-      if (block.type === 'tool_use') {
-        let args: Record<string, unknown> = {};
-        try {
-          args = block.toolJson ? JSON.parse(block.toolJson) : {};
-        } catch {
-          args = { _raw: block.toolJson };
-        }
-        yield {
-          type: 'tool_call',
-          call: { id: block.id, name: block.toolName, args },
-        };
-      }
-    }
     if (stopReason === 'max_tokens') {
       // Anthropic caps low; surface instead of silently truncating.
       yield { type: 'text', text: '\n[truncated: response hit max_tokens]' };
     }
-    yield { type: 'end' };
+    if (stopReason === 'refusal') yield { type: 'text', text: '\n[the model declined to answer]' };
+    yield { type: 'end', usage };
+  }
+
+  private modelList(): Promise<Response> {
+    return fetch(`${this.url.replace(/messages$/, 'models')}?limit=100`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(8_000),
+    });
   }
 
   async listModels(): Promise<string[]> {
-    // Static proven-stable catalogue (the /v1/models endpoint needs special API).
-    return ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'];
+    try {
+      const response = await this.modelList();
+      if (!response.ok) return [];
+      const parsed = await response.json();
+      return (parsed?.data || []).map((m: any) => String(m.id || '')).filter(Boolean);
+    } catch {
+      return [];
+    }
   }
 
   async health(): Promise<string> {
     if (!this.apiKey) return 'no API key';
-    return 'anthropic configured (key present)';
+    try {
+      const response = await this.modelList();
+      return response.ok ? 'anthropic reachable, key accepted' : `HTTP ${response.status}: key rejected or API error`;
+    } catch (error) {
+      return `unreachable: ${(error as Error).message}`;
+    }
   }
 }

@@ -7,6 +7,8 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import type { ChatMessage, ToolContext, ToolDef, ToolOutcome } from '../types.ts';
 import { WORKDIR_IGNORES } from '../types.ts';
+import { codeMap } from '../utils/codemap.ts';
+import { walk } from './globgrep.ts';
 
 /* ------------------------------------------------------------ RepoMap */
 
@@ -14,7 +16,7 @@ export function repoMapTool(): ToolDef {
   return {
     name: 'RepoMap',
     description:
-      'Compact structural map of the project: directories with file counts, top files with sizes. Read this before exploring large unknown repos.',
+      'Map of the project: the folder tree, then the source files other files depend on most, with their key definitions and line numbers. Read this before exploring large unknown repos.',
     permission: 'auto',
     parameters: {
       type: 'object',
@@ -76,6 +78,10 @@ export function repoMapTool(): ToolDef {
         return { ok: false, output: `no such path: ${base}` };
       }
       mapDir(base, 0);
+      const files: string[] = [];
+      walk(base, (file) => files.push(file));
+      const ranked = codeMap(ctx.workdir, files);
+      if (ranked.length) lines.push('', 'Most used source files (line: definition):', ...ranked);
       return { ok: true, output: lines.join('\n') };
     },
     renderCall(args) {

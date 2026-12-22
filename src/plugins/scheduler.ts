@@ -70,8 +70,9 @@ export function checkDue(workdir: string, now = new Date()): ScheduledTask[] {
       const last = task.lastFired ? new Date(task.lastFired).getTime() : new Date(task.createdAt).getTime();
       isDue = now.getTime() - last >= (task.minutes || 0) * 60_000;
     } else if (task.kind === 'daily') {
-      const today = now.toISOString().slice(0, 10);
-      const firedDay = task.lastFired?.slice(0, 10);
+      // local days, like the HH:MM they are compared with
+      const today = now.toDateString();
+      const firedDay = task.lastFired && new Date(task.lastFired).toDateString();
       const [hh, mm] = (task.time || '00:00').split(':').map(Number);
       const nowMinutes = now.getHours() * 60 + now.getMinutes();
       isDue = firedDay !== today && nowMinutes >= hh * 60 + mm && nowMinutes < hh * 60 + mm + 5;

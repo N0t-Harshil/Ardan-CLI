@@ -9,6 +9,7 @@ import {
   loadAgents,
   loadCommands,
   loadSkills,
+  renderCommand,
   substituteArguments,
 } from '../src/plugins/loader.ts';
 
@@ -48,16 +49,22 @@ test('loadCommands merges project over user dir', () => {
   assert.match(deploy.prompt, /Deploy \$ARGUMENTS now/);
 });
 
-test('custom command "! cmd" lines are replaced by the command output', () => {
+test('custom command "! cmd" lines run on use, never on load, and only when allowed', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ardan-cmd-shell-'));
   fs.mkdirSync(path.join(dir, '.ardan', 'commands'), { recursive: true });
   fs.writeFileSync(
     path.join(dir, '.ardan', 'commands', 'status.md'),
-    'Current marker:\n! echo ardan-shell-ok\nThen continue.\n',
+    'Marker for $1:\n! echo ran> proof.txt&& echo ardan-shell-ok\nThen continue.\n',
   );
   const status = loadCommands(dir).find((c) => c.name === 'status');
   assert.ok(status);
-  assert.match(status.prompt, /^Current marker:\nardan-shell-ok\nThen continue\./);
+  const proof = path.join(dir, 'proof.txt');
+  assert.equal(fs.existsSync(proof), false, 'loading must not execute anything');
+  assert.match(await renderCommand(status.prompt, 'x', dir, async () => false), /permission denied/);
+  assert.equal(fs.existsSync(proof), false);
+  const text = await renderCommand(status.prompt, 'v1', dir, async () => true);
+  assert.match(text, /^Marker for v1:\nardan-shell-ok\nThen continue\./);
+  assert.equal(fs.existsSync(proof), true);
 });
 
 test('loadAgents reads frontmatter (name, tools, maxTurns, bypass)', () => {

@@ -77,7 +77,7 @@ so the numbers show what Ardan itself adds on top of whichever LLM you use.</sub
 ### 🛠️ A full developer toolset (35 built-in tools)
 | area | what the agent can do |
 |---|---|
-| **Code** | read, write and surgically edit files; glob and regex search; a structural repo map; edit Jupyter notebooks |
+| **Code** | read, write and surgically edit files; glob and regex search; a repo map that ranks files by how much others use them; edit Jupyter notebooks |
 | **Shell** | run Bash or PowerShell; commands still running after 15 s move to the background automatically, with tools to poll, stream or kill them |
 | **Web** | fetch pages as clean text; web search |
 | **Workspace** | isolate risky work in a git worktree; a persistent JavaScript REPL for quick experiments |
@@ -89,13 +89,21 @@ so the numbers show what Ardan itself adds on top of whichever LLM you use.</sub
 Ollama, Anthropic, OpenAI, Gemini, Groq, Mistral, OpenRouter and DeepSeek
 are built in, and any OpenAI-compatible endpoint (LM Studio, vLLM,
 llama.cpp…) can be added in a few lines of config. If a provider fails
-before it starts answering, Ardan **automatically fails over** to the next
-available one. Switch model or provider mid-conversation with `/model` and
+before it starts answering, Ardan **automatically fails over** to Ollama, Groq
+or DeepSeek (whichever you have set up) and tells you it did. Local providers
+never fail over, so code you keep on your machine stays there. Switch model or provider mid-conversation with `/model` and
 `/provider`.
 
 ### 🛡️ Safe by default
-- Permission prompts for every write or command — allow once, for the
-  session, or deny. Three modes: `ask`, `acceptEdits`, `bypass`.
+- Permission prompts for every write or command, showing the exact diff or full
+  command — allow once, for the session, or deny. Three modes: `ask`, `acceptEdits`, `bypass`.
+- **Checked work:** `/check npm test` (or `--check "npm test"`) runs your tests
+  after every edit. If they fail, the model gets the output and fixes it, up to 3
+  times, so "done" means your check passed.
+- **Rules** decide without asking: `"permissionRules": { "allow": ["Bash(npm test)",
+  "Bash(git log *)"], "deny": ["Read(.env*)"] }`. Deny always wins, even with
+  `--yes`. Rules cover the named tool only, so treat deny as a guard rail, not a
+  sandbox: a shell command can still read a file that `Read` may not.
 - **File checkpoints:** every edit is snapshotted per turn, so
   `/rewind 3 files` restores your files to exactly how they were after turn 3.
 - **Hooks** let you run your own scripts before/after any tool call — e.g.
@@ -103,14 +111,19 @@ available one. Switch model or provider mid-conversation with `/model` and
 
 ### 💾 Sessions that persist
 Each project keeps its own conversation history. Resume with `--continue`,
-pick an old session with `/resume`, compact long histories with `/compact`,
+pick an old session with `/resume`, or branch one with `--continue --fork`.
+`/compact` replaces older messages with a summary, `/cost` shows the tokens each
+model really used, `/sessions delete <id>` removes a session,
 and export a session to Markdown with `/export`. An `ARDAN.md` file in your
 project acts as long-term memory (build commands, conventions) for every
-session.
+session; without one, `AGENTS.md` or `CLAUDE.md` is used. When the context is 80%
+full (`contextTokens`, default 128000; for Ollama its context size), older
+messages are summarized automatically.
 
 ### 🧩 Extensible with plain Markdown
 Drop a Markdown file in `.ardan/` to add your own **slash commands**,
-**sub-agents**, **skills** or **output styles** — no code required. Connect
+**sub-agents**, **skills** or **output styles** — no code required, or install
+published ones with `ardan plugin install owner/repo`. Connect
 any **MCP server** with one command.
 
 ## Install
@@ -142,6 +155,8 @@ save one with `ardan keys set anthropic sk-ant-...`.
 ardan                                      # interactive session
 ardan "explain how auth works in this repo" # one-shot task
 ardan --yes "make the failing tests pass"   # unattended (CI / scripts)
+ardan --yes --check "npm test" "fix issue 12" # exit code 1 unless the tests pass
+ardan --json "list the API routes"          # {"ok","text","files","usage",...} for scripts
 ardan --plan "how should we add caching?"   # research + plan only
 ardan --continue                           # pick up where you left off
 ardan -p anthropic -m claude-sonnet-4-5    # choose provider and model
@@ -232,11 +247,34 @@ ardan keys test            # check keys and connectivity
 <summary><b>Extended thinking & reasoning effort</b></summary>
 
 `"reasoningEffort": "high"` is sent to OpenAI-compatible reasoning models.
-With `"alwaysThinking": true`, Claude uses extended thinking and Gemini a
-thinking budget (`maxThinkingTokens`); the thinking streams live.
+With `"alwaysThinking": true`, Claude and Gemini think before answering and the
+thinking is shown as it arrives. `maxThinkingTokens` sets the budget for Gemini
+and for Claude 4.5 and older; newer Claude models decide for themselves.
 </details>
 
 ## Extending Ardan
+
+### Install plugins and skills
+
+```bash
+ardan plugin install anthropics/skills/skills/webapp-testing   # one skill from a GitHub repo
+ardan plugin install obra/superpowers                          # a whole plugin
+ardan plugin install ./my-plugin                               # a local folder
+ardan plugin list
+ardan plugin update                                            # all, or give a name
+ardan plugin remove webapp-testing
+```
+
+Inside a session use `/plugins install <source>`; it is active right away. If a
+repository holds several plugins, Ardan lists the ones you can pick.
+
+A plugin is any folder with `skills/`, `commands/`, `agents/` or
+`output-styles/`, or a single `SKILL.md`, so skills and plugins published for
+Claude Code generally work. Their hooks and MCP servers are not loaded; Ardan
+tells you when a plugin has some. You see what is inside and confirm before
+anything is installed, installing never runs plugin code, and whatever a plugin
+asks the model to do goes through the usual permission prompts. Plugins are
+still instructions the model follows, so install only from people you trust.
 
 ### Custom slash commands
 `.ardan/commands/changelog.md`:
@@ -252,7 +290,8 @@ Write a changelog entry for version $1 based on these commits.
 ```
 
 Now `/changelog 1.4.0` works. `$ARGUMENTS` / `$1…` are filled in from what you
-type, and lines starting with `! ` are replaced by that command's output.
+type, and lines starting with `! ` are replaced by that command's output. They
+run only when you use the command, and ask for permission like any shell call.
 
 ### Sub-agents
 `.ardan/agents/auditor.md` — call it via the `Task` tool or list with `/agents`:
@@ -266,6 +305,15 @@ maxTurns: 6
 ---
 Audit the codebase for injection, secrets and unsafe file handling.
 Report each finding with file:line and a suggested fix.
+```
+
+Sub-agents follow the same permission prompts and hooks as the main agent.
+
+To run some of them on a cheaper or faster model, route them in
+`~/.ardan/settings.json` (`provider` or `provider/model`; `default` covers the rest):
+
+```json
+"agentRouting": { "auditor": "anthropic", "default": "groq/llama-3.3-70b-versatile" }
 ```
 
 ### Skills & output styles

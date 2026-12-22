@@ -1,8 +1,9 @@
 // Ardan CLI entry: argument parsing, subcommands, REPL bootstrap.
 import fs from 'node:fs';
 import path from 'node:path';
-import { printBanner, dim, cyan, green, red, magenta, bold } from './render.ts';
+import { printBanner, readUserLine, dim, cyan, green, red, magenta, bold } from './render.ts';
 import { startRepl } from './repl.ts';
+import { pluginCommand } from './plugins/install.ts';
 import {
   autoPickProvider,
   createProvider,
@@ -10,10 +11,12 @@ import {
   findApiKey,
   getApiBase,
   loadSettings,
-  saveSettings,
+  updateSettings,
   ollamaReachable,
 } from './config.ts';
-import { PROVIDER_META } from './providers/base.ts';
+import { PROVIDER_META, resolveProviderName } from './providers/base.ts';
+
+import type { Settings } from './types.ts';
 
 export const VERSION = '0.6.0';
 
@@ -30,10 +33,13 @@ ${bold('Options')}
   -p, --provider <name>       ollama | anthropic | openai | gemini | groq | mistral | openrouter | deepseek
   -m, --model <name>          model id (defaults per provider; see: ardan models)
   -y, --yes                   auto-accept tool calls (for scripts/CI)
+      --check <command>       run after edits; failures go back to the model (e.g. "npm test")
+      --json                  one-shot: print one JSON result on stdout, progress on stderr
       --plan                  start in plan mode (read-only tools)
       --cwd <dir>             working directory (default: current)
       --resume <id>           resume session id
   -c, --continue              resume latest session
+      --fork                  with --resume/--continue: branch into a new session
   -h, --help                  this help
   -v, --version               version
 
@@ -46,6 +52,8 @@ ${bold('Subcommands')}
   ardan mcp list              configured MCP stdio servers
   ardan mcp add <name> -- <command> [args...]
   ardan mcp remove <name>
+  ardan plugin install <owner/repo[/path] | git url | ./folder>   add skills, commands, agents
+  ardan plugin list | update [name] | remove <name>
 
 ${bold('Env')}   ARDAN_PROVIDER, ARDAN_MODEL, ARDAN_PERMISSIONS=ask|acceptEdits|bypass,
   ARDAN_REASONING_EFFORT=low|medium|high, ARDAN_DISABLE_CRON, ARDAN_DISABLE_TASK_NOTIFICATIONS
@@ -71,7 +79,7 @@ if (HELP) {
 const argv = process.argv.slice(2);
 const positional: string[] = [];
 const flags: Record<string, string | boolean> = {};
-const BOOL_FLAGS = new Set(['yes', 'plan', 'continue']);
+const BOOL_FLAGS = new Set(['yes', 'plan', 'continue', 'fork', 'json']);
 const SHORTS: Record<string, string> = {
   p: 'provider', m: 'model', y: 'yes', c: 'continue',
 };
@@ -107,12 +115,18 @@ for (let i = 0; i < argv.length; i++) {
 
 /* --------------------------------------------------------- subcommands */
 const subcommand = positional[0];
-const settings = loadSettings();
+let settings: Settings;
+try {
+  settings = loadSettings();
+} catch (error) {
+  console.error(red(`✖ ${(error as Error).message}`));
+  process.exit(1);
+}
 
 function saveKey(provider: string, key: string): void {
-  settings.providers = settings.providers || {};
-  settings.providers[provider] = { ...(settings.providers[provider] || {}), apiKey: key };
-  saveSettings(settings);
+  const name = resolveProviderName(provider);
+  const providers = { ...settings.providers, [name]: { ...settings.providers?.[name], apiKey: key } };
+  updateSettings({ providers: providers as Settings['providers'] });
 }
 
 if (subcommand === 'keys') {
@@ -169,8 +183,7 @@ if (subcommand === 'mcp') {
       process.exit(1);
     }
     serverMap[name] = { command: rest[0], args: rest.slice(1) };
-    settings.mcpServers = serverMap;
-    saveSettings(settings);
+    updateSettings({ mcpServers: serverMap });
     console.log(
       green(`✔ MCP server '${name}' saved — restart ardan to connect:\n  ${rest.join(' ')}`),
     );
@@ -183,8 +196,7 @@ if (subcommand === 'mcp') {
       process.exit(1);
     }
     delete serverMap[name];
-    settings.mcpServers = serverMap;
-    saveSettings(settings);
+    updateSettings({ mcpServers: serverMap });
     console.log(green(`✔ removed '${name}'`));
     process.exit(0);
   }
@@ -196,6 +208,22 @@ if (subcommand === 'mcp') {
     console.log(`  ${cyan(name)}  ${dim([config.command, ...(config.args || [])].join(' '))}`);
   }
   process.exit(0);
+}
+
+if (['plugin', 'plugins', 'skill', 'skills'].includes(subcommand)) {
+  try {
+    const result = await pluginCommand(positional.slice(1), async (summary) => {
+      console.log(summary);
+      if (flags.yes) return true;
+      if (!process.stdin.isTTY) throw new Error('not a terminal: add --yes to confirm');
+      return /^y(es)?$/i.test((await readUserLine('  continue? [y/n] ')).trim());
+    });
+    console.log(result);
+    process.exit(0);
+  } catch (error) {
+    console.error(red(`✖ ${(error as Error).message}`));
+    process.exit(1);
+  }
 }
 
 if (subcommand === 'providers') {
@@ -239,20 +267,32 @@ if (!fs.existsSync(workdir)) {
 }
 process.chdir(workdir);
 
-const chosenProvider =
+const chosenProvider = resolveProviderName(
   (typeof flags.provider === 'string' ? flags.provider : undefined) ||
   process.env.ARDAN_PROVIDER ||
   settings.defaultProvider ||
-  autoPickProvider(settings);
+  autoPickProvider(settings),
+);
 const chosenModel =
   (typeof flags.model === 'string' ? flags.model : undefined) ||
   process.env.ARDAN_MODEL ||
   settings.providers?.[chosenProvider]?.model ||
   defaultModelFor(chosenProvider);
 
-printBanner(chosenProvider, chosenModel);
-
 const prompt = positional.length ? positional.join(' ') : undefined;
+
+let printJson: ((result: object) => void) | undefined;
+if (flags.json) {
+  if (!prompt) {
+    console.error(red('✖ --json needs a task: ardan --json "<task>"'));
+    process.exit(1);
+  }
+  const stdout = process.stdout.write.bind(process.stdout);
+  printJson = (result) => void stdout(`${JSON.stringify(result)}\n`);
+  process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
+}
+
+printBanner(chosenProvider, chosenModel);
 
 // not awaited: on exit the REPL lets the event loop drain naturally, and an
 // unsettled top-level await would turn that into exit code 13
@@ -262,9 +302,12 @@ void startRepl({
   modelOverride: chosenModel,
   resumeId: typeof flags.resume === 'string' ? (flags.resume as string) : undefined,
   continueFlag: Boolean(flags.continue),
+  fork: Boolean(flags.fork),
   autoYes: Boolean(flags.yes) || process.env.ARDAN_AUTO_ACCEPT === '1',
   planMode: Boolean(flags.plan),
   oneShot: prompt,
+  check: typeof flags.check === 'string' ? flags.check : undefined,
+  printJson,
 }).catch((error) => {
   console.error(error);
   process.exit(1);

@@ -26,15 +26,16 @@ export function captureFileHistory(ctx: ToolContext, file: string): void {
     ctx.state.set('fileHistory', [] as FileCheckpoint[]).get('fileHistory');
   const history = registry as FileCheckpoint[];
   const turn = Number(ctx.state.get('turnIndex') || 0);
-  const last = [...history].reverse().find((entry) => entry.file === file);
+  // the first capture in a turn is the state to rewind to
+  if (history.some((entry) => entry.file === file && entry.turn === turn)) return;
+  let content: string | null = null; // null = did not exist before
   try {
-    const content = fs.readFileSync(file, 'utf8');
-    if (last && last.content === content) return; // no change since last capture
-    history.push({ turn, file, content });
-  } catch {
-    if (last && last.content === null) return;
-    history.push({ turn, file, content: null }); // file did not exist before
+    content = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    // unreadable is not missing: rewinding must never delete such a file
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
   }
+  history.push({ turn, file, content });
 }
 
 function applyRestore(
@@ -216,8 +217,16 @@ export function editTool(): ToolDef {
       captureFileHistory(ctx, file);
       try {
         const before = fs.readFileSync(file, 'utf8');
-        const oldString = String(args.old_string);
-        const newString = String(args.new_string ?? '');
+        let oldString = String(args.old_string);
+        let newString = String(args.new_string ?? '');
+        // models write \n; match files that use Windows line endings
+        if (!before.includes(oldString) && before.includes('\r\n')) {
+          const crlf = (text: string) => text.replace(/\r?\n/g, '\r\n');
+          if (before.includes(crlf(oldString))) {
+            oldString = crlf(oldString);
+            newString = crlf(newString);
+          }
+        }
         if (!before.includes(oldString)) {
           const base = path.basename(file);
           return {
@@ -232,7 +241,7 @@ export function editTool(): ToolDef {
             output: `old_string appears ${count} times; either add surrounding context to make it unique or set replace_all=true`,
           };
         }
-        const after = args.replace_all ? before.split(oldString).join(newString) : before.replace(oldString, newString);
+        const after = args.replace_all ? before.split(oldString).join(newString) : before.replace(oldString, () => newString);
         fs.writeFileSync(file, after, 'utf8');
         return { ok: true, output: `edited ${file} (replaced ${args.replace_all ? count : 1} occurrence(s))` };
       } catch (error) {

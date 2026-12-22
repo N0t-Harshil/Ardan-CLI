@@ -6,6 +6,7 @@ import type {
   StreamEvent,
   ToolCall,
   ToolDef,
+  Usage,
 } from '../types.ts';
 import type { ProviderMeta } from './base.ts';
 import { readErrorBody } from './sse.ts';
@@ -25,6 +26,7 @@ function sanitizeSchema(node: unknown): unknown {
 
 interface GeminiPart {
   text?: string;
+  thought?: boolean;
   functionCall?: { name: string; args?: Record<string, unknown> };
   functionResponse?: { name: string; response?: unknown };
 }
@@ -103,6 +105,7 @@ export class GeminiProvider implements Provider {
     if (this.maxThinkingTokens) {
       (body.generationConfig as Record<string, unknown>).thinkingConfig = {
         thinkingBudget: this.maxThinkingTokens,
+        includeThoughts: true,
       };
     }
     if (system) body.systemInstruction = { parts: [{ text: system }] };
@@ -141,6 +144,7 @@ export class GeminiProvider implements Provider {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let usage: Usage | undefined;
 
     const handleLine = (line: string): StreamEvent[] => {
       const events: StreamEvent[] = [];
@@ -150,9 +154,17 @@ export class GeminiProvider implements Provider {
       } catch {
         return events;
       }
+      if (parsed?.error) throw new ProviderError(String(parsed.error.message || 'stream error'), this.name);
+      const counts = parsed?.usageMetadata; // running totals
+      if (counts) {
+        usage = {
+          input: counts.promptTokenCount || 0,
+          output: (counts.candidatesTokenCount || 0) + (counts.thoughtsTokenCount || 0),
+        };
+      }
       const parts = parsed?.candidates?.[0]?.content?.parts || [];
       for (const part of parts) {
-        if (part.text) events.push({ type: 'text', text: part.text });
+        if (part.text) events.push({ type: part.thought ? 'thinking' : 'text', text: part.text });
         if (part.functionCall) {
           const call: ToolCall = {
             id: `call_${part.functionCall.name}`,
@@ -183,7 +195,7 @@ export class GeminiProvider implements Provider {
     if (buffer.startsWith('data:')) {
       yield* handleLine(buffer.slice(5).trim());
     }
-    yield { type: 'end' };
+    yield { type: 'end', usage };
   }
 
   async listModels(): Promise<string[]> {
@@ -204,6 +216,14 @@ export class GeminiProvider implements Provider {
   }
 
   async health(): Promise<string> {
-    return 'google configured (key present)';
+    try {
+      const response = await fetch(`${API_BASE}/models?pageSize=1`, {
+        headers: { 'x-goog-api-key': this.apiKey },
+        signal: AbortSignal.timeout(8_000),
+      });
+      return response.ok ? 'google reachable, key accepted' : `HTTP ${response.status}: key rejected or API error`;
+    } catch (error) {
+      return `unreachable: ${(error as Error).message}`;
+    }
   }
 }

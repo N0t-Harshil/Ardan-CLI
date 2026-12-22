@@ -51,12 +51,16 @@ export function spawnShell(
   command: string,
   cwd: string,
 ): ReturnType<typeof spawn> {
-  return spawn(shell, [...argsPrefix, command], {
+  // cmd.exe /s strips the outermost quotes, so it needs a pair of its own or
+  // `"C:\\Program Files\\x.exe" "arg"` breaks. PowerShell takes normal quoting.
+  const isCmd = shell === 'cmd.exe';
+  return spawn(shell, [...argsPrefix, isCmd ? `"${command}"` : command], {
     cwd,
     env: process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
-    windowsVerbatimArguments: process.platform === 'win32',
+    windowsVerbatimArguments: isCmd,
+    detached: process.platform !== 'win32', // own process group, so killTree reaches children
   });
 }
 
@@ -69,9 +73,13 @@ export function killTree(pid: number): void {
     }
   } else {
     try {
-      process.kill(pid, 'SIGKILL');
+      process.kill(-pid, 'SIGKILL'); // the whole group
     } catch {
-      /* best-effort */
+      try {
+        process.kill(pid, 'SIGKILL'); // not a group leader
+      } catch {
+        /* already gone */
+      }
     }
   }
 }

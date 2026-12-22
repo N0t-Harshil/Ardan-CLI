@@ -14,6 +14,8 @@ export interface ChatMessage {
   toolCalls?: ToolCall[];
   /** For tool results. */
   toolCallId?: string;
+  /** Signed provider thinking blocks; must be sent back while a tool loop is running. */
+  thinking?: Array<Record<string, unknown>>;
 }
 
 export type ToolOutcome = {
@@ -50,8 +52,20 @@ export interface ToolDef {
 
 export type StreamEvent =
   | { type: 'text'; text: string }
+  /** Live reasoning text, shown but never part of the answer. */
+  | { type: 'thinking'; text: string }
+  /** A complete provider-native thinking block to replay (Anthropic). */
+  | { type: 'thinking_block'; block: Record<string, unknown> }
+  | { type: 'notice'; text: string }
   | { type: 'tool_call'; call: ToolCall }
-  | { type: 'end'; tokensPerSecond?: number };
+  /** `model` is set when another provider than the requested one answered. */
+  | { type: 'end'; tokensPerSecond?: number; usage?: Usage; model?: string };
+
+/** Token counts as billed by the provider, cached input included. */
+export interface Usage {
+  input: number;
+  output: number;
+}
 
 export interface Provider {
   readonly name: string;
@@ -101,6 +115,12 @@ export interface Settings {
   /** Extended thinking (Anthropic thinking blocks, Gemini thinkingBudget). */
   alwaysThinking?: boolean;
   maxThinkingTokens?: number;
+  /** "Tool" or "Tool(pattern)", * matches anything. Deny wins, even over --yes. */
+  permissionRules?: { allow?: string[]; deny?: string[] };
+  /** Context size in tokens; older messages are summarized at 80% of it. */
+  contextTokens?: number;
+  /** Sub-agent name (or "default") -> "provider" or "provider/model". */
+  agentRouting?: Record<string, string>;
   /** LSP servers (stdio) for the Diagnostics tool: name -> {command, extensions?}. */
   lspServers?: Record<string, { command: string; args?: string[]; env?: Record<string, string>; extensions?: string[] }>;
 }
@@ -108,6 +128,8 @@ export interface Settings {
 export interface SessionEvent {
   type: 'user' | 'assistant' | 'tool_result' | 'summary';
   text?: string;
+  /** Context sent ahead of a user prompt (attached files, active goal). */
+  prefix?: string;
   toolCalls?: ToolCall[];
   toolCallId?: string;
   toolName?: string;

@@ -3,11 +3,28 @@
 //   .ardan/commands/*.md   (project + ~/.ardan/commands)
 //   .ardan/agents/*.md
 //   <skill-dir>/SKILL.md   (.ardan/skills/*, ~/.ardan/skills/*)
-// Project files take precedence over user files on name collision.
+// Installed plugins (~/.ardan/plugins/<name>/{commands,agents,skills,...}) load
+// first, then user files, then project files; later ones win a name collision.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { configDir } from '../session.ts';
+
+/** Folders to read `kind` from, lowest precedence first. */
+function sourceDirs(workdir: string, kind: string): string[] {
+  const root = path.join(configDir(), 'plugins');
+  let plugins: string[] = [];
+  try {
+    plugins = fs.readdirSync(root).filter((name) => !name.startsWith('.')).sort();
+  } catch {
+    /* none installed */
+  }
+  return [
+    ...plugins.map((name) => path.join(root, name, kind)),
+    path.join(configDir(), kind),
+    path.join(workdir, '.ardan', kind),
+  ];
+}
 
 export interface Frontmatter {
   data: Record<string, string>;
@@ -25,9 +42,19 @@ export function parseFrontmatter(markdown: string): Frontmatter {
   const header = normalized.slice(4, end);
   const body = normalized.slice(end + 4).replace(/^\n+/, '');
   const data: Record<string, string> = {};
+  let key = '';
   for (const line of header.split('\n')) {
     const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
-    if (match) data[match[1].toLowerCase()] = match[2].trim();
+    if (match) {
+      key = match[1].toLowerCase();
+      const value = match[2].trim();
+      const quoted = /^(["'])(.*)\1$/.exec(value) || /^(\[)(.*)\]$/.exec(value);
+      data[key] = /^[>|][+-]?$/.test(value) ? '' : quoted ? quoted[2] : value; // > and | start a block
+    } else if (key && /^\s+\S/.test(line)) {
+      // block text, or a "- item" list, which becomes comma separated
+      const item = /^\s*-\s+(.*)$/.exec(line);
+      data[key] += (data[key] ? (item ? ', ' : ' ') : '') + (item ? item[1] : line).trim();
+    }
   }
   return { data, body };
 }
@@ -49,12 +76,8 @@ export interface CustomCommand {
 }
 
 export function loadCommands(workdir: string): CustomCommand[] {
-  const sources = [
-    path.join(os.homedir(), '.ardan', 'commands'),
-    path.join(workdir, '.ardan', 'commands'),
-  ];
   const byName = new Map<string, CustomCommand>();
-  for (const dir of sources) {
+  for (const dir of sourceDirs(workdir, 'commands')) {
     for (const entry of listMarkdown(dir)) {
       try {
         const raw = fs.readFileSync(entry, 'utf8');
@@ -63,7 +86,7 @@ export function loadCommands(workdir: string): CustomCommand[] {
         byName.set(name, {
           name,
           description: data.description || `custom command (${entry})`,
-          prompt: preprocessPrompt(body),
+          prompt: body,
           file: entry,
         });
       } catch {
@@ -75,33 +98,44 @@ export function loadCommands(workdir: string): CustomCommand[] {
 }
 
 /**
- * Commands can inject shell output inline (! cmd) for static lookups.
- * Registered as a lazy loader to keep the prompt factory pure.
+ * Build the prompt for one use of a custom command: fill in arguments and
+ * replace embedded commands with their output. Runs only when the user
+ * invokes the command, and only what `allow` approves: these files come with
+ * the repository, so loading them must never execute anything.
  */
-function preprocessPrompt(body: string): string {
-  const SHELL_RE = /^! (.*)$/gm;
-  return body
-    .split('\n')
-    .map((line) => {
-      const match = SHELL_RE.exec(line);
-      SHELL_RE.lastIndex = 0;
-      if (!match) return line;
-      const command = match[1].trim();
-      try {
-        return execSync(command, {
-          shell: process.platform === 'win32' ? 'cmd.exe' : 'bash',
-          encoding: 'utf8',
-          timeout: 10_000,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-      } catch (error) {
-        return `[command failed: ${(error as Error).message.slice(0, 120)}]`;
-      }
-    })
-    .join('\n');
+export async function renderCommand(
+  body: string,
+  argText: string,
+  cwd: string,
+  allow: (command: string) => Promise<boolean>,
+): Promise<string> {
+  const run = async (command: string): Promise<string> => {
+    if (!(await allow(command))) return `[command not run, permission denied: ${command}]`;
+    try {
+      return execSync(command, {
+        cwd,
+        shell: process.platform === 'win32' ? 'cmd.exe' : 'bash',
+        encoding: 'utf8',
+        timeout: 10_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch (error) {
+      return `[command failed: ${(error as Error).message.slice(0, 120)}]`;
+    }
+  };
+  // "! cmd" on its own line, or !`cmd` anywhere. Arguments are filled in only
+  // outside commands, so typed text never reaches the shell.
+  let out = '';
+  let last = 0;
+  for (const match of body.matchAll(/^! (.+)$|!`([^`\n]+)`/gm)) {
+    out += substituteArguments(body.slice(last, match.index), argText);
+    out += await run((match[1] || match[2]).trim());
+    last = match.index + match[0].length;
+  }
+  return out + substituteArguments(body.slice(last), argText);
 }
 
-function listMarkdown(dir: string): string[] {
+export function listMarkdown(dir: string): string[] {
   try {
     return fs
       .readdirSync(dir, { withFileTypes: true })
@@ -122,12 +156,8 @@ export interface OutputStyle {
 }
 
 export function loadOutputStyles(workdir: string): OutputStyle[] {
-  const sources = [
-    path.join(os.homedir(), '.ardan', 'output-styles'),
-    path.join(workdir, '.ardan', 'output-styles'),
-  ];
   const byName = new Map<string, OutputStyle>();
-  for (const dir of sources) {
+  for (const dir of sourceDirs(workdir, 'output-styles')) {
     for (const entry of listMarkdown(dir)) {
       try {
         const { data, body } = parseFrontmatter(fs.readFileSync(entry, 'utf8'));
@@ -159,12 +189,8 @@ export interface AgentDef {
 }
 
 export function loadAgents(workdir: string): AgentDef[] {
-  const sources = [
-    path.join(os.homedir(), '.ardan', 'agents'),
-    path.join(workdir, '.ardan', 'agents'),
-  ];
   const byName = new Map<string, AgentDef>();
-  for (const dir of sources) {
+  for (const dir of sourceDirs(workdir, 'agents')) {
     for (const entry of listMarkdown(dir)) {
       try {
         const { data, body } = parseFrontmatter(fs.readFileSync(entry, 'utf8'));
@@ -174,7 +200,8 @@ export function loadAgents(workdir: string): AgentDef[] {
           name,
           description: data.description || `custom subagent (${name})`,
           tools: toolsField && toolsField.length ? toolsField : undefined,
-          model: data.model && data.model !== 'inherit' ? data.model : undefined,
+          // published agents name Claude tiers; those mean nothing to other providers
+          model: data.model && !['inherit', 'sonnet', 'opus', 'haiku'].includes(data.model) ? data.model : undefined,
           maxTurns: data.maxturns ? Number(data.maxturns) : undefined,
           permissionMode: data.permissionmode === 'bypassPermissions' ? 'bypassPermissions' : 'default',
           prompt: body.trim(),
@@ -199,20 +226,17 @@ export interface SkillDef {
 }
 
 export function loadSkills(workdir: string): SkillDef[] {
-  const sources = [
-    path.join(os.homedir(), '.ardan', 'skills'),
-    path.join(workdir, '.ardan', 'skills'),
-  ];
   const byName = new Map<string, SkillDef>();
-  for (const root of sources) {
-    let dirs: string[] = [];
+  for (const root of sourceDirs(workdir, 'skills')) {
+    // a plugin may itself be one skill: plugins/<name>/SKILL.md
+    const dirs = path.dirname(path.dirname(root)) === path.join(configDir(), 'plugins') ? [path.dirname(root)] : [];
     try {
-      dirs = fs
+      dirs.push(...fs
         .readdirSync(root, { withFileTypes: true })
         .filter((e) => e.isDirectory())
-        .map((e) => path.join(root, e.name));
+        .map((e) => path.join(root, e.name)));
     } catch {
-      continue;
+      /* no skills folder */
     }
     for (const dir of dirs) {
       const skillFile = path.join(dir, 'SKILL.md');

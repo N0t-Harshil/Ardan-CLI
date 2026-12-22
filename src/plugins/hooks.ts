@@ -74,7 +74,7 @@ export async function runHook(
       const shell = process.platform === 'win32' ? 'cmd.exe' : 'bash';
       const args =
         process.platform === 'win32'
-          ? ['/d', '/s', '/c', entry.command]
+          ? ['/d', '/s', '/c', `"${entry.command}"`]
           : ['-c', entry.command];
       child = spawn(shell, args, {
         cwd: workdir,

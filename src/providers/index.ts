@@ -21,23 +21,31 @@ export class FailoverProvider implements Provider {
     tools: ToolDef[],
     signal: AbortSignal,
   ): AsyncGenerator<StreamEvent> {
-    let lastError: unknown;
+    let firstError: unknown;
     for (const provider of this.chain) {
       if (signal.aborted) break;
       let emitted = false;
       try {
         for await (const event of provider.stream(messages, tools, signal)) {
+          if (!emitted && firstError) {
+            yield {
+              type: 'notice',
+              text: `${(firstError as Error).message.slice(0, 160)} — answered by ${provider.name} (${provider.model}) instead`,
+            };
+          }
           emitted = true;
-          yield event;
+          yield event.type === 'end' && provider !== this.chain[0]
+            ? { ...event, model: `${provider.name}/${provider.model}` }
+            : event;
         }
         return;
       } catch (error) {
         // Fail over only if the stream never produced output.
         if (signal.aborted || emitted) throw error;
-        lastError = error;
+        firstError ??= error; // the primary's error is the one worth reporting
       }
     }
-    throw lastError ?? new ProviderError('no provider available', 'failover');
+    throw firstError ?? new ProviderError('no provider available', 'failover');
   }
 
   async listModels(): Promise<string[]> {

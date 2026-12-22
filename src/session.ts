@@ -112,11 +112,10 @@ export class SessionStore {
   }
 
   /**
-   * Truncate the transcript so everything up to (and including) the
-   * N-th user turn is dropped; the conversation continues from the
-   * (N-1)-th user turn's replies. Returns the number of removed events.
+   * Keep user turns 1..n and drop everything after them.
+   * Returns the number of removed events.
    */
-  rewind(userTurnsToDrop: number): number {
+  rewind(userTurnsToKeep: number): number {
     const raw = fs.readFileSync(this.file, 'utf8');
     const lines = raw.split('\n');
     let seenUser = 0;
@@ -126,7 +125,7 @@ export class SessionStore {
         const parsed = JSON.parse(lines[i]) as { type?: string; text?: string };
         if (parsed.type === 'user') {
           seenUser++;
-          if (seenUser > userTurnsToDrop) {
+          if (seenUser > userTurnsToKeep) {
             cut = i;
             break;
           }
@@ -146,9 +145,12 @@ export class SessionStore {
       }
     }
     if (cut === -1) return 0;
-    const removed = lines.slice(cut).filter((line) => line.trim()).length;
-    fs.writeFileSync(this.file, lines.slice(0, cut).join('\n').trimEnd() + '\n', 'utf8');
-    return removed;
+    // tokens of rewound turns were still spent
+    const isUsage = (line: string) => line.startsWith('{"type":"usage"');
+    const dropped = lines.slice(cut).filter((line) => line.trim());
+    const spent = dropped.filter(isUsage);
+    fs.writeFileSync(this.file, [...lines.slice(0, cut).filter(Boolean), ...spent].join('\n') + '\n', 'utf8');
+    return dropped.length - spent.length;
   }
 
   /** Write the transcript as human-readable markdown. */
@@ -191,12 +193,17 @@ export class SessionStore {
     }
   }
 
+  /** User prompts so far; /rewind and file checkpoints number turns by this. */
+  userTurns(): number {
+    return this.readEvents().filter((event) => event.type === 'user').length;
+  }
+
   /** Replay events into a ChatMessage[] conversation. */
   replay(): ChatMessage[] {
     const history: ChatMessage[] = [];
     for (const event of this.readEvents()) {
       if (event.type === 'user') {
-        history.push({ role: 'user', content: event.text || '' });
+        history.push({ role: 'user', content: [event.prefix, event.text].filter(Boolean).join('\n\n') });
       } else if (event.type === 'assistant') {
         history.push({
           role: 'assistant',
@@ -216,9 +223,25 @@ export class SessionStore {
     return history;
   }
 
-  compact(): void {
+  /** Everything before the latest user prompt, as text for a summary ('' = nothing to do). */
+  olderTranscript(maxChars = 60_000): string {
     const events = this.readEvents();
-    const keep = events.slice(-40);
+    return events
+      .slice(0, Math.max(0, events.findLastIndex((event) => event.type === 'user')))
+      .map((event) => {
+        const calls = event.toolCalls?.length ? ` ${JSON.stringify(event.toolCalls).slice(0, 1000)}` : '';
+        return `${event.type}: ${(event.text || event.output || '').slice(0, 2000)}${calls}`;
+      })
+      .join('\n')
+      .slice(-maxChars);
+  }
+
+  /** With a summary, keep only the latest turn; without one, the last 40 events. */
+  compact(summary?: string): void {
+    const events = this.readEvents();
+    const keep = events.slice(summary ? events.findLastIndex((event) => event.type === 'user') : -40);
+    // a tool result without its call is rejected by the APIs
+    while (keep[0]?.type === 'tool_result') keep.shift();
     // keep meta envelopes (session header, title, goal) so /sessions still shows them
     let meta: string[] = [];
     try {
@@ -233,8 +256,20 @@ export class SessionStore {
       /* new file */
     }
     fs.writeFileSync(this.file, meta.length ? meta.join('\n') + '\n' : '', 'utf8');
-    this.append({ type: 'summary', text: `${events.length - keep.length} older events trimmed` });
+    this.append({ type: 'summary', text: summary || `${events.length - keep.length} older events trimmed` });
     for (const event of keep) this.appendEvent(event);
+  }
+
+  /** The command run after edits (see /check). Kept in the user's own folder, so a repository cannot set it. */
+  static checkFile(cwd: string): string {
+    return path.join(projectDir(cwd), 'check.txt');
+  }
+
+  /** A new session that starts as a copy of this one. */
+  fork(): SessionStore {
+    const copy = new SessionStore(this.cwd);
+    if (fs.existsSync(this.file)) fs.copyFileSync(this.file, copy.file);
+    return copy;
   }
 
   static list(cwd: string): SessionMeta[] {

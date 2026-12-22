@@ -28,7 +28,7 @@ export function globToRegExp(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`);
 }
 
-function walk(root: string, onFile: (file: string) => void, maxTotal = 20_000): void {
+export function walk(root: string, onFile: (file: string) => void, maxTotal = 20_000): void {
   const stack = [root];
   let seen = 0;
   while (stack.length && seen < maxTotal) {
@@ -121,7 +121,7 @@ export function grepTool(): ToolDef {
       const results: string[] = [];
       const binaryGuard = Buffer.from([0, 0, 0]);
 
-      walk(base, (file) => {
+      const searchFile = (file: string): void => {
         if (results.length >= 100) return;
         let content: Buffer;
         try {
@@ -140,7 +140,11 @@ export function grepTool(): ToolDef {
             if (results.length >= 100) break;
           }
         }
-      });
+      };
+      const stat = fs.statSync(base, { throwIfNoEntry: false });
+      if (!stat) return { ok: false, output: `no such path: ${args.path}` };
+      if (stat.isFile()) searchFile(base);
+      else walk(base, searchFile);
       if (!results.length) return { ok: true, output: `no matches for /${pattern}/ in ${args.path || '.'}` };
       return {
         ok: true,

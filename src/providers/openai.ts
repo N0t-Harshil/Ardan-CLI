@@ -7,6 +7,7 @@ import type {
   StreamEvent,
   ToolCall,
   ToolDef,
+  Usage,
 } from '../types.ts';
 import type { ProviderMeta } from './base.ts';
 import { readErrorBody, streamSse } from './sse.ts';
@@ -99,6 +100,8 @@ export class OpenAICompatProvider implements Provider {
       stream: true,
       max_tokens: this.maxTokens,
     };
+    // Mistral rejects unknown fields and reports usage without being asked
+    if (this.name !== 'mistral') body.stream_options = { include_usage: true };
     if (this.reasoningEffort) {
       body.reasoning_effort = this.reasoningEffort;
     }
@@ -135,12 +138,19 @@ export class OpenAICompatProvider implements Provider {
     }
 
     const fragments = new Map<number, Fragment>();
+    let usage: Usage | undefined;
     for await (const payload of streamSse(response.body)) {
       let parsed: any;
       try {
         parsed = JSON.parse(payload);
       } catch {
         continue;
+      }
+      if (parsed?.error) {
+        throw new ProviderError(String(parsed.error.message || JSON.stringify(parsed.error)), this.name);
+      }
+      if (parsed?.usage) {
+        usage = { input: parsed.usage.prompt_tokens || 0, output: parsed.usage.completion_tokens || 0 };
       }
       const choice = parsed?.choices?.[0];
       if (!choice) continue;
@@ -177,7 +187,7 @@ export class OpenAICompatProvider implements Provider {
       };
       yield { type: 'tool_call', call };
     }
-    yield { type: 'end' };
+    yield { type: 'end', usage };
   }
 
   async listModels(): Promise<string[]> {

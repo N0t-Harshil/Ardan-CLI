@@ -7,6 +7,7 @@ import { OllamaProvider } from './providers/ollama.ts';
 import { AnthropicProvider } from './providers/anthropic.ts';
 import { GeminiProvider } from './providers/gemini.ts';
 import { OpenAICompatProvider } from './providers/openai.ts';
+import { buildFailover } from './providers/index.ts';
 import {
   DEFAULTS,
   PROVIDER_META,
@@ -23,17 +24,21 @@ export function settingsPath(): string {
   return path.join(configDir(), 'settings.json');
 }
 
-export function loadSettings(): Settings {
+/** Throws on a broken file: ignoring it would drop guard hooks, and saving would erase it. */
+function readStored(): Partial<Settings> {
   const file = settingsPath();
-  let stored: Partial<Settings> = {};
+  if (!fs.existsSync(file)) return {}; // fresh install
   try {
-    stored = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    /* fresh install */
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`cannot read ${file}: ${(error as Error).message}`);
   }
-  const envPermissions = process.env.ARDAN_PERMISSIONS;
+}
+
+export function loadSettings(): Settings {
+  const stored = readStored();
   return {
-    defaultProvider: stored.defaultProvider || process.env.ARDAN_PROVIDER || DEFAULTS.provider,
+    defaultProvider: stored.defaultProvider || process.env.ARDAN_PROVIDER || '', // empty = auto-pick
     model:
       process.env.ARDAN_MODEL ||
       stored.model ||
@@ -42,7 +47,7 @@ export function loadSettings(): Settings {
       (process.env.ARDAN_PERMISSIONS as Settings['permissions']) ||
       stored.permissions ||
       'ask',
-    maxTurns: Number(stored.maxTurns ?? 30),
+    maxTurns: Number(process.env.ARDAN_MAX_TURNS || stored.maxTurns || 30),
     maxTokens: Number(stored.maxTokens ?? 8192),
     providers: stored.providers || {},
     mcpServers: stored.mcpServers || {},
@@ -52,12 +57,22 @@ export function loadSettings(): Settings {
     alwaysThinking: Boolean(stored.alwaysThinking || process.env.ARDAN_ALWAYS_THINKING),
     maxThinkingTokens: Number(stored.maxThinkingTokens ?? 4096),
     lspServers: stored.lspServers || {},
+    permissionRules: stored.permissionRules || {},
+    contextTokens: Number(stored.contextTokens) || undefined,
+    agentRouting: stored.agentRouting || {},
   } satisfies Settings;
 }
 
-export function saveSettings(settings: Settings): void {
+/**
+ * Merge `patch` into settings.json. Works on the stored file, not the loaded
+ * settings, so environment overrides (ARDAN_PERMISSIONS=bypass) never become
+ * permanent.
+ */
+export function updateSettings(patch: Partial<Settings>): void {
+  const stored = readStored();
   fs.mkdirSync(configDir(), { recursive: true });
-  fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2));
+  // holds API keys: owner-only when created (POSIX)
+  fs.writeFileSync(settingsPath(), JSON.stringify({ ...stored, ...patch }, null, 2), { mode: 0o600 });
 }
 
 /* ------------------------------------------------------------------ keys */
@@ -130,29 +145,21 @@ function providerDefaultBase(name: string): string | undefined {
 
 export const defaultModels = PROVIDER_META;
 
+const PROVIDER_DEFAULT_MODELS: Record<string, string> = {
+  ollama: 'qwen2.5-coder:14b',
+  anthropic: 'claude-sonnet-4-5',
+  gemini: 'gemini-2.5-flash',
+  openai: 'gpt-4.1',
+  groq: 'llama-3.3-70b-versatile',
+  mistral: 'codestral-latest',
+  openrouter: 'deepseek/deepseek-chat',
+  deepseek: 'deepseek-chat',
+};
+
 export function defaultModelFor(provider: string): string {
   const env = process.env['ARDAN_MODEL'];
   if (env) return env;
-  switch (provider) {
-    case 'ollama':
-      return 'qwen2.5-coder:14b';
-    case 'anthropic':
-      return 'claude-sonnet-4-5';
-    case 'gemini':
-      return 'gemini-2.5-flash';
-    case 'openai':
-      return 'gpt-4.1';
-    case 'groq':
-      return 'llama-3.3-70b-versatile';
-    case 'mistral':
-      return 'codestral-latest';
-    case 'openrouter':
-      return 'deepseek/deepseek-chat';
-    case 'deepseek':
-      return 'deepseek-chat';
-    default:
-      return 'gpt-4.1';
-  }
+  return PROVIDER_DEFAULT_MODELS[provider] || 'gpt-4.1';
 }
 
 /* ----------------------------------------------------------- constructing */
@@ -210,6 +217,28 @@ export function createProvider(
   );
 }
 
+/** Local endpoints never fail over: the user chose to keep their code on this machine. */
+function isLocal(provider: string, settings: Settings): boolean {
+  if (provider === 'ollama') return true;
+  try {
+    return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(getApiBase(provider, settings) || '').hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** The provider for a session: `createProvider` plus whichever fallbacks are configured. */
+export function createSessionProvider(name: string, model: string | undefined, settings: Settings): Provider {
+  const primary = resolveProviderName(name);
+  const provider = createProvider(primary, model, settings);
+  if (isLocal(primary, settings)) return provider;
+  const fallbacks = failoverChain(settings, primary)
+    .slice(1)
+    .filter((candidate) => candidate === 'ollama' || findApiKey(candidate, settings))
+    .map((candidate) => createProvider(candidate, settings.providers?.[candidate]?.model || PROVIDER_DEFAULT_MODELS[candidate], settings));
+  return buildFailover(provider, fallbacks);
+}
+
 /** Highest-priority chain for failover. */
 export function failoverChain(settings: Settings, primary: string): string[] {
   const chain = [primary];
@@ -223,8 +252,8 @@ export function failoverChain(settings: Settings, primary: string): string[] {
 export function ollamaReachable(base: string): boolean {
   try {
     const probe = spawnSync(
-      'node',
-      ['-e', `fetch('${base}/api/tags').then(r=>process.exit(0)).catch(()=>process.exit(1))`],
+      process.execPath,
+      ['-e', `fetch(${JSON.stringify(`${base}/api/tags`)}).then(r=>process.exit(0)).catch(()=>process.exit(1))`],
       { timeout: 4000 },
     );
     return probe.status === 0;
@@ -240,7 +269,7 @@ export function autoPickProvider(settings: Settings): string {
   } else if (ollamaReachable(getApiBase('ollama', settings) as string)) {
     return 'ollama';
   }
-  for (const name of ['ollama', 'anthropic', 'openai', 'gemini', 'groq', 'mistral', 'openrouter']) {
+  for (const name of ['ollama', 'anthropic', 'openai', 'gemini', 'groq', 'mistral', 'openrouter', 'deepseek']) {
     if (name === pref) continue;
     if (name === 'ollama') {
       if (ollamaReachable(getApiBase('ollama', settings) as string)) return name;
@@ -248,5 +277,5 @@ export function autoPickProvider(settings: Settings): string {
     }
     if (findApiKey(name, settings)) return name;
   }
-  return 'ollama';
+  return DEFAULTS.provider;
 }
